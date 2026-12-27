@@ -5,13 +5,14 @@ SECRET_KEY MUST be overridden via environment variable in any real
 deployment — the default here is only for local development and is
 intentionally obvious so nobody mistakes it for something safe to ship.
 """
+import logging
 import os
 import secrets
 import datetime
 from typing import Optional
 
 import bcrypt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from slowapi import Limiter
@@ -21,19 +22,43 @@ from sqlalchemy.orm import Session
 from . import models
 from .database import get_db
 
-SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "dev-only-secret-change-me-before-deploying")
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+if not SECRET_KEY:
+    if os.environ.get("RENDER"):  # Render sets this on every service
+        # A default that is readable in the source would let anyone forge a
+        # login, so use a random one. Side effect: restarts sign people out.
+        SECRET_KEY = secrets.token_hex(32)
+        logging.getLogger("findme").warning(
+            "JWT_SECRET_KEY not set. Using a temporary one; everyone is signed out on restart."
+        )
+    else:
+        SECRET_KEY = "dev-only-secret-change-me-before-deploying"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
 RESET_TOKEN_EXPIRE_MINUTES = 30
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
 
+
+def client_ip(request: Request) -> str:
+    """
+    The visitor's IP. Behind Render's proxy request.client is the proxy, which
+    would put every visitor in one shared rate-limit bucket.
+    """
+    if os.environ.get("RENDER"):
+        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "")
+        ip = forwarded.split(",")[0].strip()
+        if ip:
+            return ip
+    return get_remote_address(request)
+
+
 # Shared rate limiter — keyed by client IP. In-memory by default, which is
 # correct for a single instance; if you ever run multiple backend
 # instances behind a load balancer, point this at Redis instead
 # (Limiter(key_func=..., storage_uri="redis://...")) so limits are shared
 # across instances rather than reset per-instance.
-limiter = Limiter(key_func=get_remote_address)
+limiter = Limiter(key_func=client_ip)
 
 
 def hash_password(password: str) -> str:

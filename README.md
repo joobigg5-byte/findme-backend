@@ -18,7 +18,15 @@ organization's data (all three were blocked and verified — see
 - Real rate limiting — 5 signups/hour and 10 logins/minute per IP,
   actually enforced (see `test_backend.py`, which fires 12 rapid logins
   and confirms a 429 shows up before the 12th)
-- Full CRUD for facilities, directory items, staff, and live notices
+- Full CRUD for facilities, directory items, staff, and live notices, plus
+  updates (`/happenings`) and visitor guides (`/guides`)
+- Facility types: mall, church, government, hotel, hospital, school,
+  airport or station, museum, stadium, office
+- Bulk import: `POST /facilities/{id}/directory/bulk`, up to 2,000 entries, all
+  or nothing, skipping entries already listed
+- Goods finder: `/facilities/{id}/products`, up to 20,000 items per facility.
+  `/products/bulk` adds or updates, so re-uploading a sheet refreshes prices
+- Older databases gain any missing tables and columns on startup; data is kept
 - Public, unauthenticated reads for the guest-facing side (a QR scan should
   never require a login) alongside authenticated writes for admins
 - Structured logging to stdout — every real host, Render included, picks
@@ -27,26 +35,18 @@ organization's data (all three were blocked and verified — see
 
 ## What this does NOT do yet
 
-- **Email isn't actually sent yet.** `app/email_utils.py` has the real
-  token logic but stubs the send step (logs it instead) — sending a real
-  email needs a provider account (SendGrid, SES, Postmark) this
-  environment can't create for you. Wiring one in is a small, isolated
-  change once you have that account.
-- It isn't live on the public internet. It only exists as code + a database
-  file until you deploy it somewhere.
 - No billing (Stripe isn't wired up).
 - No external integrations (PMS, POS, indoor positioning) — see the main
   conversation for what those would be per facility type.
 - No email verification on signup — anyone can currently sign up with any
   email address, including one they don't own.
-- SQLite, not Postgres. Fine for development and even fine for a first
-  handful of real customers; swap before you have serious concurrent write
-  load (see below — it's a one-line change).
+- The database is chosen by `DATABASE_URL`: Postgres when set, a local SQLite
+  file when not. On a free Render web service that file is wiped on every
+  restart. Open `/health` to see which one is in use.
 
 ## Running it locally
 
 ```bash
-cd backend
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
@@ -63,67 +63,42 @@ python3 test_backend.py
 
 ## Deploying it for real
 
-The repo includes `render.yaml` — a Render Blueprint that provisions the web
-service and a Postgres database together, wires them to each other, and
-generates a secure JWT secret automatically. No manual form-filling.
+`render.yaml` describes the web service only. The database is created
+separately so that a paid plan can be chosen for it.
 
-**1. Push this code to a GitHub repo.**
+1. In Render, create a **Postgres** database and copy its **Internal Database URL**.
+2. In the web service, open **Environment** and set the values below.
+3. Push to `main`. Render builds and restarts the service by itself.
+4. Open `/health`.
 
-```bash
-cd backend
-git init
-git add .
-git commit -m "find-me backend"
-```
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | The Internal Database URL |
+| `JWT_SECRET_KEY` | Any long random text. Changing it signs everyone out |
+| `CORS_ORIGINS` | `https://find-me.wittyhub.co` |
+| `FRONTEND_URL` | `https://find-me.wittyhub.co` |
+| `RESEND_API_KEY` | From resend.com. Without it, password reset is off |
+| `EMAIL_FROM` | Optional. Default `find-me <no-reply@wittyhub.co>`; the domain must be verified in Resend |
 
-Create a new empty repo on GitHub (no README/license — this already has
-one), then:
+**Check storage before anyone signs up.** `/health` must say
+`"storage": "permanent (postgres)"`. If it says `temporary (sqlite)`, the
+service has no `DATABASE_URL`: create a Render Postgres database, copy its
+Internal Database URL, and add it to the web service as `DATABASE_URL`.
 
-```bash
-git remote add origin https://github.com/YOUR-USERNAME/findme-backend.git
-git branch -M main
-git push -u origin main
-```
-
-**2. Sign up at render.com** — no credit card needed for the free tier.
-
-**3. New → Blueprint**, connect the GitHub repo you just pushed. Render
-detects `render.yaml` automatically and shows a review page listing exactly
-what it's about to create (one web service, one database). Confirm the
-database plan shows **Free**, then click **Deploy Blueprint**.
-
-**4. Wait for the build** (a couple of minutes the first time), then open
-the URL Render gives you — it'll look like
-`https://findme-backend-xxxx.onrender.com`. Check `/health` first, then
-`/docs` for the live, clickable API.
-
-**One thing to know about the free tier**: the free Postgres database is
-deleted after 30 days. Fine for testing and demoing now — just don't be
-surprised if it's gone in a month. When you're ready for this to be
-lasting, come back and I'll walk you through upgrading the database plan
-(one field change, no code changes).
+**The free database expires after 30 days** and is deleted 14 days later.
+Use a paid database plan for any real customer.
 
 The free web service also spins down after 15 minutes of no traffic and
 takes 30-60 seconds to wake back up on the next request — worth knowing if
 you're about to demo this live to someone and don't want an awkward pause.
 Hitting `/health` right before a demo wakes it up in advance.
 
-**5. Point the frontend at it.** The existing `find-me.html` frontend reads
-everything from an in-memory `BUILDINGS` object. Connecting it for real
-means replacing those reads with `fetch()` calls to this API — for example,
-`renderHome()` would call `GET /facilities/by-slug/{slug}` instead of
-reading `BUILDINGS[state.buildingId]`. This is a genuinely separate piece of
-work (rewiring ~30 render functions from sync object reads to async fetch
-calls) — happy to start on it now that there's a real URL to actually test
-against.
-
 ## Before real hotel guests use this
 
 - **Set `CORS_ORIGINS`** to your actual frontend's domain — it defaults to
   allowing everything, which is fine for local dev and logs a warning on
   startup to remind you it's not set.
-- **Wire a real email provider** — see the caveat above. Password reset
-  and any future "invite a teammate" flow both depend on this.
+- **Turn on email** by setting `RESEND_API_KEY`. Password reset depends on it.
 - **The free database plan** is exactly that — free, and temporary. Upgrade
   it once this is more than a demo.
 
@@ -137,12 +112,13 @@ backend/
     database.py       SQLAlchemy engine/session setup
     models.py         ORM models: Organization, User (now with
                        password-reset token fields), Facility,
-                       DirectoryItem, StaffMember, Caution
+                       DirectoryItem, StaffMember, Caution,
+                       Happening, Guide, Product
     schemas.py         Pydantic request/response validation
     auth.py             bcrypt hashing, JWT issue/verify, reset-token
                         generation, the shared rate limiter instance
-    email_utils.py       send_email() — real token logic upstream of
-                          this, honestly-stubbed send step (see above)
+    email_utils.py       send_email() through Resend, off until
+                          RESEND_API_KEY is set
     routers/
       auth.py          signup, login, forgot-password, reset-password —
                         all rate-limited
@@ -152,6 +128,8 @@ backend/
       directory.py      Directory item CRUD, nested under a facility
       staff.py            Staff CRUD, nested under a facility
       cautions.py          Live notices, nested under a facility
+      products.py          Goods sold by each shop
+      content.py           Updates and visitor guides, nested under a facility
   test_backend.py         Real test suite — run it against a live server
   requirements.txt
   render.yaml               One-click Blueprint deploy config

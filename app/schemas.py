@@ -4,8 +4,11 @@ FastAPI uses these for automatic request validation and for generating the
 live OpenAPI docs at /docs.
 """
 import datetime
-from typing import Optional, List
-from pydantic import BaseModel, EmailStr, Field
+from typing import Annotated, List, Optional
+from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field
+
+# Text columns can hold NULL; send guests an empty string instead.
+Text = Annotated[str, BeforeValidator(lambda v: v or "")]
 
 
 # ---------- Auth ----------
@@ -42,144 +45,204 @@ class TokenResponse(BaseModel):
 
 
 # ---------- Facility ----------
+# Lengths match the database columns: Postgres rejects longer values.
 
-class FacilityCreate(BaseModel):
-    slug: str = Field(..., min_length=1, max_length=120, pattern=r"^[a-z0-9-]+$")
-    name: str = Field(..., min_length=1, max_length=200)
-    subtitle: str = ""
-    tagline: str = ""
-    receptionist: str = ""
-    address: str = ""
-    hours: str = ""
-    city: str = ""
-    country: str = ""
-    category: str = ""
-    lat: Optional[float] = None
-    lng: Optional[float] = None
-    template_type: Optional[str] = None
+SLUG = r"^[a-z0-9-]+$"
+FACILITY_TYPES = "^(mall|church|government|hotel|hospital|school|transit|museum|venue|office)$"
 
 
 class FacilityUpdate(BaseModel):
-    name: Optional[str] = None
-    subtitle: Optional[str] = None
-    tagline: Optional[str] = None
-    receptionist: Optional[str] = None
-    address: Optional[str] = None
-    hours: Optional[str] = None
-    city: Optional[str] = None
-    country: Optional[str] = None
-    category: Optional[str] = None
-    lat: Optional[float] = None
-    lng: Optional[float] = None
-    template_type: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    subtitle: Optional[str] = Field(None, max_length=200)
+    tagline: Optional[str] = Field(None, max_length=2000)
+    receptionist: Optional[str] = Field(None, max_length=100)
+    address: Optional[str] = Field(None, max_length=300)
+    hours: Optional[str] = Field(None, max_length=200)
+    phone: Optional[str] = Field(None, max_length=60)
+    city: Optional[str] = Field(None, max_length=120)
+    country: Optional[str] = Field(None, max_length=120)
+    category: Optional[str] = Field(None, max_length=60)
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
+    template_type: Optional[str] = Field(None, pattern=FACILITY_TYPES)
+    language: Optional[str] = Field(None, max_length=20, pattern="^[A-Za-z-]*$")
+
+
+class FacilityCreate(FacilityUpdate):
+    slug: str = Field(..., min_length=1, max_length=120, pattern=SLUG)
+    name: str = Field(..., min_length=1, max_length=200)
 
 
 class FacilityOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     slug: str
     name: str
-    subtitle: str
-    tagline: str
-    receptionist: str
-    address: str
-    hours: str
-    city: str
-    country: str
-    category: str
+    subtitle: Text = ""
+    tagline: Text = ""
+    receptionist: Text = ""
+    address: Text = ""
+    hours: Text = ""
+    phone: Text = ""
+    city: Text = ""
+    country: Text = ""
+    category: Text = ""
     lat: Optional[float]
     lng: Optional[float]
     template_type: Optional[str]
-
-    class Config:
-        from_attributes = True
+    language: Text = ""
 
 
 # ---------- Directory items ----------
 
-class DirectoryItemCreate(BaseModel):
+class DirectoryItemUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    category: Optional[str] = Field(None, pattern="^(people|rooms|places)$")
+    floor: Optional[str] = Field(None, max_length=60)
+    room: Optional[str] = Field(None, max_length=60)
+    description: Optional[str] = Field(None, max_length=4000)
+    status: Optional[str] = Field(None, max_length=20)
+    icon: Optional[str] = Field(None, max_length=40)
+    shop_type: Optional[str] = Field(None, max_length=80)
+    hours: Optional[str] = Field(None, max_length=200)
+    phone: Optional[str] = Field(None, max_length=60)
+    directions: Optional[str] = Field(None, max_length=4000)
+
+
+class DirectoryItemCreate(DirectoryItemUpdate):
     name: str = Field(..., min_length=1, max_length=200)
     category: str = Field("places", pattern="^(people|rooms|places)$")
-    floor: str = ""
-    room: str = ""
-    description: str = ""
-    status: Optional[str] = None
-    icon: str = "door"
-
-
-class DirectoryItemUpdate(BaseModel):
-    name: Optional[str] = None
-    category: Optional[str] = None
-    floor: Optional[str] = None
-    room: Optional[str] = None
-    description: Optional[str] = None
-    status: Optional[str] = None
-    icon: Optional[str] = None
 
 
 class DirectoryItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     facility_id: int
     name: str
     category: str
-    floor: str
-    room: str
-    description: str
+    floor: Text = ""
+    room: Text = ""
+    description: Text = ""
     status: Optional[str]
-    icon: str
+    icon: Text = ""
+    shop_type: Text = ""
+    hours: Text = ""
+    phone: Text = ""
+    directions: Text = ""
 
-    class Config:
-        from_attributes = True
+
+class BulkImport(BaseModel):
+    items: List[DirectoryItemCreate] = Field(..., min_length=1, max_length=2000)
+
+
+class BulkResult(BaseModel):
+    added: int
+    skipped: int  # already in the directory: same name, floor and unit
+
+
+# ---------- Goods ----------
+
+class ProductUpdate(BaseModel):
+    directory_item_id: Optional[int] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    price: Optional[str] = Field(None, max_length=40)
+    shelf: Optional[str] = Field(None, max_length=120)
+    in_stock: Optional[bool] = None
+
+
+class ProductIn(BaseModel):
+    directory_item_id: int  # the shop that sells it
+    name: str = Field(..., min_length=1, max_length=200)
+    price: str = Field("", max_length=40)
+    shelf: str = Field("", max_length=120)
+    in_stock: bool = True
+
+
+class ProductOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    directory_item_id: int
+    name: str
+    price: Text = ""
+    shelf: Text = ""
+    in_stock: bool
+
+
+class ProductBulk(BaseModel):
+    items: List[ProductIn] = Field(..., min_length=1, max_length=2000)
+
+
+class ProductBulkResult(BaseModel):
+    added: int
+    updated: int
 
 
 # ---------- Staff ----------
 
-class StaffCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200)
-    role: str = ""
-    department: str = ""
+class StaffUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    role: Optional[str] = Field(None, max_length=150)
+    department: Optional[str] = Field(None, max_length=150)
     dest_directory_item_id: Optional[int] = None
-    phone: str = ""
-    email: str = ""
-    hours: str = ""
+    phone: Optional[str] = Field(None, max_length=60)
+    email: Optional[str] = Field(None, max_length=255)
+    hours: Optional[str] = Field(None, max_length=200)
+    handles: Optional[List[str]] = None
+    today_status: Optional[str] = Field(None, pattern="^(in|remote|out)$")
+
+
+class StaffCreate(StaffUpdate):
+    name: str = Field(..., min_length=1, max_length=200)
     handles: List[str] = []
     today_status: str = Field("in", pattern="^(in|remote|out)$")
 
 
-class StaffUpdate(BaseModel):
-    name: Optional[str] = None
-    role: Optional[str] = None
-    department: Optional[str] = None
-    dest_directory_item_id: Optional[int] = None
-    phone: Optional[str] = None
-    email: Optional[str] = None
-    hours: Optional[str] = None
-    handles: Optional[List[str]] = None
-    today_status: Optional[str] = None
-
-
 class StaffOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     facility_id: int
     name: str
-    role: str
-    department: str
+    role: Text = ""
+    department: Text = ""
     dest_directory_item_id: Optional[int]
-    phone: str
-    email: str
-    hours: str
+    phone: Text = ""
+    email: Text = ""
+    hours: Text = ""
     handles: List[str]
     today_status: str
 
-    class Config:
-        from_attributes = True
+
+# ---------- Updates (events and news) and guides ----------
+
+class HappeningCreate(BaseModel):
+    type: str = Field("event", pattern="^(event|news|construction|tender)$")
+    title: str = Field(..., min_length=1, max_length=300)
+    date: str = Field("", max_length=120)
+    description: str = Field("", max_length=4000)
+
+
+class HappeningOut(HappeningCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+
+
+class GuideCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=300)
+    category: str = Field("", max_length=80)
+    description: str = Field("", max_length=4000)
+
+
+class GuideOut(GuideCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
 
 
 # ---------- Cautions ----------
 
 class CautionCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=300)
-    area: str = ""
-    description: str = ""
+    area: str = Field("", max_length=150)
+    description: str = Field("", max_length=4000)
 
 
 class CautionOut(BaseModel):

@@ -2,10 +2,16 @@
 Real, executable proof that the backend works — not a description of what
 it should do, an actual client hitting the actual running server.
 """
-import requests
+import http.server
+import json
+import os
 import sys
+import threading
+import time
 
-BASE = "http://localhost:8000"
+import requests
+
+BASE = os.environ.get("BASE", "http://localhost:8000")
 passes = 0
 failures = 0
 
@@ -24,6 +30,8 @@ def main():
     # ---------- HEALTH ----------
     r = requests.get(f"{BASE}/health")
     ok("health check returns 200", r.status_code == 200)
+    expected = "postgres" if os.environ.get("DATABASE_URL", "").startswith("postgres") else "sqlite"
+    ok(f"health check reports {expected} storage", expected in r.json()["storage"], r.text)
 
     # ---------- SIGNUP: two separate organizations ----------
     r_a = requests.post(f"{BASE}/auth/signup", json={
@@ -181,6 +189,21 @@ def main():
     r_staff_still = requests.get(f"{BASE}/facilities/{facility_a_id}/staff")
     ok("staff member still exists after org B's blocked delete attempt", any(s["id"] == staff_id for s in r_staff_still.json()))
 
+    # ---------- DESK LINKS (Postgres enforces these; SQLite did not) ----------
+    r_desk = requests.post(f"{BASE}/facilities/{facility_a_id}/directory", headers=headers_a, json={"name": "Desk"})
+    desk_id = r_desk.json()["id"]
+    r_link = requests.put(f"{BASE}/facilities/{facility_a_id}/staff/{staff_id}", headers=headers_a,
+                          json={"dest_directory_item_id": desk_id})
+    ok("staff can be linked to a desk", r_link.status_code == 200, r_link.text)
+    r_bad = requests.put(f"{BASE}/facilities/{facility_a_id}/staff/{staff_id}", headers=headers_a,
+                         json={"dest_directory_item_id": 999999})
+    ok("linking to a desk that doesn't exist is a clean 400", r_bad.status_code == 400, str(r_bad.status_code))
+    r_del = requests.delete(f"{BASE}/facilities/{facility_a_id}/directory/{desk_id}", headers=headers_a)
+    ok("a desk with staff linked to it can be deleted", r_del.status_code == 204, str(r_del.status_code))
+    r_after = requests.get(f"{BASE}/facilities/{facility_a_id}/staff").json()
+    ok("the staff member stays, with the link cleared",
+       [s["dest_directory_item_id"] for s in r_after if s["id"] == staff_id] == [None])
+
     # ---------- CAUTIONS: staff posts, guest sees it live ----------
     r_caution = requests.post(f"{BASE}/facilities/{facility_a_id}/cautions", headers=headers_a, json={
         "title": "Pool closed for maintenance", "area": "Pool Deck",
@@ -194,59 +217,113 @@ def main():
         any(c["title"] == "Pool closed for maintenance" for c in r_caution_public.json()),
     )
 
+    for kind, body in (("happenings", {"title": "x"}), ("guides", {"title": "x"}), ("directory", {"name": "x"}), ("cautions", {"title": "x"})):
+        requests.post(f"{BASE}/facilities/{facility_b_id}/{kind}", headers=headers_b, json=body)
+    did = requests.get(f"{BASE}/facilities/{facility_b_id}/directory").json()[0]["id"]
+    requests.post(f"{BASE}/facilities/{facility_b_id}/staff", headers=headers_b, json={"name": "x", "dest_directory_item_id": did})
+
     # ---------- CLEANUP OWNER CAN DELETE THEIR OWN FACILITY ----------
     r_own_delete = requests.delete(f"{BASE}/facilities/{facility_b_id}", headers=headers_b)
     ok("org B CAN delete its own facility", r_own_delete.status_code == 204)
     r_confirm_gone = requests.get(f"{BASE}/facilities/{facility_b_id}")
     ok("org B's facility is genuinely gone after deletion", r_confirm_gone.status_code == 404)
 
+    # ---------- MALL: fields, bulk import ----------
+    F = f"{BASE}/facilities/{facility_a_id}"
+    r = requests.put(F, headers=headers_a, json={"template_type": "mall", "phone": "+1 555 0100"})
+    ok("facility type and phone save", r.status_code == 200 and r.json()["template_type"] == "mall" and r.json()["phone"] == "+1 555 0100", r.text)
+    r = requests.put(F, headers=headers_a, json={"template_type": "spaceship"})
+    ok("an unknown facility type is refused", r.status_code == 422)
+    shops = [{"name": f"Shop {i}", "floor": str(i % 3 + 1), "room": f"U{i}", "shop_type": "Fashion"} for i in range(300)]
+    shops[0].update(hours="10-9", phone="555", directions="Walk in\nTurn left at the fountain")
+    r = requests.post(F + "/directory/bulk", headers=headers_a, json={"items": shops})
+    ok("300 shops import in one go", r.status_code == 201 and r.json() == {"added": 300, "skipped": 0}, r.text)
+    r = requests.post(F + "/directory/bulk", headers=headers_a, json={"items": shops + [{"name": "New one"}]})
+    ok("importing the same list again adds only what's new", r.json() == {"added": 1, "skipped": 300}, r.text)
+    got = [d for d in requests.get(F + "/directory").json() if d["name"] == "Shop 0"][0]
+    ok("shop fields come back", (got["shop_type"], got["room"], got["hours"], got["phone"]) == ("Fashion", "U0", "10-9", "555") and "fountain" in got["directions"], str(got))
+    r = requests.post(F + "/directory/bulk", headers=headers_b, json={"items": shops})
+    ok("another organization can't import into it", r.status_code == 404)
+    r = requests.post(F + "/directory/bulk", headers=headers_a, json={"items": [{"name": "Good"}, {"name": "x" * 500}]})
+    ok("one bad row refuses the whole import", r.status_code == 422 and not any(d["name"] == "Good" for d in requests.get(F + "/directory").json()))
+    r = requests.post(F + "/staff", headers=headers_a, json={"name": "A", "phone": "9" * 200})
+    ok("over-long text is a clean error, not a crash", r.status_code == 422, str(r.status_code))
+
+    # ---------- UPDATES AND GUIDES ----------
+    for kind, body in (("happenings", {"type": "event", "title": "Sale", "date": "Friday"}), ("guides", {"title": "Returns", "description": "Ask the shop"})):
+        r = requests.post(f"{F}/{kind}", headers=headers_a, json=body)
+        ok(f"{kind}: owner can post", r.status_code == 201, r.text)
+        eid = r.json()["id"]
+        ok(f"{kind}: guests can read", [e["title"] for e in requests.get(f"{F}/{kind}").json()] == [body["title"]])
+        ok(f"{kind}: others can't post or delete", requests.post(f"{F}/{kind}", headers=headers_b, json=body).status_code == 404
+           and requests.delete(f"{F}/{kind}/{eid}", headers=headers_b).status_code == 404)
+        ok(f"{kind}: owner can delete", requests.delete(f"{F}/{kind}/{eid}", headers=headers_a).status_code == 204
+           and requests.get(f"{F}/{kind}").json() == [])
+        requests.post(f"{F}/{kind}", headers=headers_a, json=body)
+
     # ---------- PASSWORD RESET FLOW ----------
-    r_forgot = requests.post(f"{BASE}/auth/forgot-password", json={"email": "owner@grandplaza.example"})
-    ok("forgot-password returns 200 for a real email", r_forgot.status_code == 200)
+    # ---------- GOODS ----------
+    r = requests.post(f"{BASE}/auth/signup", json={"organization_name": "Goods", "email": "goods@example.com", "password": "password123"})
+    gh = {"Authorization": "Bearer " + r.json()["access_token"]}
+    fid = requests.post(f"{BASE}/facilities", headers=gh, json={"slug": "goods-mall", "name": "Goods Mall", "template_type": "mall", "language": "fr"}).json()["id"]
+    shop = requests.post(f"{BASE}/facilities/{fid}/directory", headers=gh, json={"name": "Shoe Shop", "floor": "1"}).json()["id"]
+    url = f"{BASE}/facilities/{fid}/products"
+    goods = lambda *items, headers=gh: requests.post(url + "/bulk", headers=headers, json={"items": list(items)})
+    boots = {"directory_item_id": shop, "name": "Boots", "price": "N45,000", "shelf": "Aisle 2"}
+    r = goods(boots, {"directory_item_id": shop, "name": "Laces"})
+    ok("goods are added", r.status_code == 200 and r.json() == {"added": 2, "updated": 0}, r.text)
+    r = goods({**boots, "name": "BOOTS", "price": "N40,000", "in_stock": False})
+    listed = requests.get(url).json()
+    ok("sending goods again updates them", r.json() == {"added": 0, "updated": 1} and [(p["price"], p["in_stock"]) for p in listed] == [("N40,000", False), ("", True)], str(listed))
+    ok("adding goods needs a sign-in", goods(boots, headers={}).status_code == 401)
+    r2 = requests.post(f"{BASE}/facilities", headers=gh, json={"slug": "goods-two", "name": "Two"}).json()["id"]
+    r = requests.post(f"{BASE}/facilities/{r2}/products/bulk", headers=gh, json={"items": [boots]})
+    ok("goods can't point at another facility's shop", r.status_code == 400, r.text)
+    r = requests.put(f"{url}/{listed[0]['id']}", headers=gh, json={"in_stock": True})
+    ok("one item can be changed alone", r.json()["in_stock"] is True and r.json()["price"] == "N40,000", r.text)
+    ok("too many goods are refused whole", all(goods(*[{"directory_item_id": shop, "name": f"G{n}-{i}"} for i in range(2000)]).status_code == code for n, code in [(n, 200) for n in range(9)] + [(9, 400)]) and len(requests.get(url).json()) == 18002)
+    ok("an item can be removed", requests.delete(f"{url}/{listed[1]['id']}", headers=gh).status_code == 204)
+    ok("removing a shop removes its goods", requests.delete(f"{BASE}/facilities/{fid}/directory/{shop}", headers=gh).status_code == 204 and requests.get(url).json() == [])
+    shop = requests.post(f"{BASE}/facilities/{fid}/directory", headers=gh, json={"name": "Shoe Shop", "floor": "1"}).json()["id"]
+    goods({**boots, "directory_item_id": shop})
+    ok("a facility with goods can be deleted", requests.delete(f"{BASE}/facilities/{fid}", headers=gh).status_code == 204)
 
-    r_forgot_unknown = requests.post(f"{BASE}/auth/forgot-password", json={"email": "nobody@nowhere.example"})
-    ok("forgot-password ALSO returns 200 for an unknown email (doesn't leak which emails exist)", r_forgot_unknown.status_code == 200)
-    ok(
-        "both responses have the identical generic message (no email-enumeration signal)",
-        r_forgot.json()["message"] == r_forgot_unknown.json()["message"],
-    )
+    if not os.environ.get("RESEND_API_KEY"):
+        r = requests.post(f"{BASE}/auth/forgot-password", json={"email": "owner@grandplaza.example"})
+        ok("with email off, forgot-password says so instead of pretending", r.status_code == 503, r.text)
+    else:
+        inbox = []
 
-    # Pull the real token straight from the database — this is what a real
-    # email would have delivered as a link; we don't have email sending
-    # configured, so we read the same value the (stubbed) email would contain.
-    import sqlite3
-    conn = sqlite3.connect("findme.db")
-    cur = conn.cursor()
-    cur.execute("SELECT reset_token FROM users WHERE email = ?", ("owner@grandplaza.example",))
-    row = cur.fetchone()
-    conn.close()
-    ok("a real reset token was actually generated and stored", row is not None and row[0] is not None)
-    reset_token = row[0]
+        class FakeResend(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                inbox.append((dict(self.headers), body))
+                self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
 
-    r_reset_bad_token = requests.post(f"{BASE}/auth/reset-password", json={
-        "token": "not-a-real-token", "new_password": "irrelevant12345",
-    })
-    ok("resetting with a bogus token is rejected", r_reset_bad_token.status_code == 400)
+            def log_message(self, *a):
+                pass
 
-    r_reset = requests.post(f"{BASE}/auth/reset-password", json={
-        "token": reset_token, "new_password": "brandNewPassword789",
-    })
-    ok("resetting with the real token succeeds", r_reset.status_code == 200, r_reset.text)
-
-    r_old_login = requests.post(f"{BASE}/auth/login", data={
-        "username": "owner@grandplaza.example", "password": "supersecret123",
-    })
-    ok("the OLD password no longer works after reset", r_old_login.status_code == 401)
-
-    r_new_login = requests.post(f"{BASE}/auth/login", data={
-        "username": "owner@grandplaza.example", "password": "brandNewPassword789",
-    })
-    ok("the NEW password works after reset", r_new_login.status_code == 200)
-
-    r_reuse_token = requests.post(f"{BASE}/auth/reset-password", json={
-        "token": reset_token, "new_password": "tryingAgain999",
-    })
-    ok("the same reset token cannot be used twice", r_reuse_token.status_code == 400)
+        server = http.server.HTTPServer(("127.0.0.1", int(os.environ["RESEND_API_URL"].split(":")[2].split("/")[0])), FakeResend)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        known = requests.post(f"{BASE}/auth/forgot-password", json={"email": "OWNER@grandplaza.example"})
+        unknown = requests.post(f"{BASE}/auth/forgot-password", json={"email": "nobody@nowhere.example"})
+        ok("same answer for a real and an unknown email", known.status_code == unknown.status_code == 200 and known.json() == unknown.json(), known.text)
+        time.sleep(1)
+        ok("exactly one email goes out, to the real account", [m["to"] for _, m in inbox] == [["owner@grandplaza.example"]], str(inbox))
+        head, mail = inbox[0]
+        ok("it carries a key and a user agent", head["Authorization"].startswith("Bearer ") and head["User-Agent"].startswith("find-me"))
+        reset_token = mail["text"].split("#reset=")[1].split()[0]
+        from sqlalchemy import text
+        from app.database import engine
+        with engine.connect() as conn:
+            stored = conn.execute(text("SELECT reset_token FROM users WHERE email = 'owner@grandplaza.example'")).scalar()
+        ok("the database never holds a usable link", stored and stored != reset_token)
+        reset = lambda t, p: requests.post(f"{BASE}/auth/reset-password", json={"token": t, "new_password": p}).status_code
+        login = lambda p: requests.post(f"{BASE}/auth/login", data={"username": "owner@grandplaza.example", "password": p}).status_code
+        ok("a made-up token is refused", reset("nope", "irrelevant123") == 400)
+        ok("the emailed token works", reset(reset_token, "brandNewPassword789") == 200)
+        ok("old password stops working, new one works", login("supersecret123") == 401 and login("brandNewPassword789") == 200)
+        ok("the token works only once", reset(reset_token, "tryingAgain999") == 400)
 
     # ---------- RATE LIMITING ----------
     # Login is limited to 10/minute per IP. Fire 12 rapid requests and

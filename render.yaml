@@ -6,13 +6,17 @@ services:
     buildCommand: "pip install -r requirements.txt"
     startCommand: "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
     envVars:
+      # Paste the Internal Database URL of your Render Postgres here, in the
+      # dashboard. Kept out of this file on purpose: a sync must never point
+      # the live service back at an old or expired database.
       - key: DATABASE_URL
-        fromDatabase:
-          name: findme-db
-          property: connectionString
+        sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
-
-databases:
-  - name: findme-db
-    plan: free
+      - key: CORS_ORIGINS
+        value: https://find-me.wittyhub.co
+      - key: FRONTEND_URL
+        value: https://find-me.wittyhub.co
+      # From resend.com. Until it is set, password reset is off.
+      - key: RESEND_API_KEY
+        sync: false

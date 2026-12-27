@@ -1,36 +1,44 @@
 """
-Email sending.
+Email, sent through Resend (resend.com) over HTTPS.
 
-send_email() below is a STUB — it logs the email instead of sending it.
-That's the honest state of things: sending real email needs a real
-provider account (SendGrid, AWS SES, Postmark, etc.) with real API
-credentials, which this environment doesn't have and can't create for you.
-
-Wiring a real provider is a small, isolated change — swap the body of
-send_email() for that provider's SDK call, add the API key as an
-environment variable, and every caller (password reset, and any future
-"invite a teammate" or "notify on signup" flow) picks it up automatically
-without changes anywhere else.
+Off until RESEND_API_KEY is set. EMAIL_FROM must be an address on a domain
+you have verified in Resend, e.g. "find-me <no-reply@wittyhub.co>".
 """
+import json
 import logging
+import os
+import urllib.error
+import urllib.request
 
 logger = logging.getLogger("findme.email")
+API_URL = os.environ.get("RESEND_API_URL", "https://api.resend.com/emails")
 
 
-def send_email(to: str, subject: str, body: str) -> None:
-    """
-    STUB: logs the email instead of sending it. Replace this function body
-    with a real provider call before relying on this in production —
-    e.g. for SendGrid:
+def email_enabled() -> bool:
+    return bool(os.environ.get("RESEND_API_KEY"))
 
-        import sendgrid
-        from sendgrid.helpers.mail import Mail
-        sg = sendgrid.SendGridAPIClient(os.environ["SENDGRID_API_KEY"])
-        sg.send(Mail(from_email="noreply@yourdomain.com", to_emails=to,
-                      subject=subject, plain_text_content=body))
-    """
-    logger.info("=== EMAIL WOULD BE SENT (no provider configured) ===")
-    logger.info("To: %s", to)
-    logger.info("Subject: %s", subject)
-    logger.info("Body:\n%s", body)
-    logger.info("=== END EMAIL ===")
+
+def send_email(to: str, subject: str, body: str) -> bool:
+    """Returns True if the provider accepted it. Never logs the body: it can hold a reset link."""
+    request = urllib.request.Request(
+        API_URL,
+        data=json.dumps({
+            "from": os.environ.get("EMAIL_FROM", "find-me <no-reply@wittyhub.co>"),
+            "to": [to],
+            "subject": subject,
+            "text": body,
+        }).encode(),
+        headers={
+            "Authorization": "Bearer " + os.environ.get("RESEND_API_KEY", ""),
+            "Content-Type": "application/json",
+            "User-Agent": "find-me/1.1",  # Resend rejects requests without one
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10):
+            return True
+    except urllib.error.HTTPError as e:
+        logger.error("Email not sent: %s %s", e.code, e.read()[:300].decode(errors="replace"))
+    except OSError as e:
+        logger.error("Email not sent: %s", e)
+    return False

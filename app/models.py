@@ -13,7 +13,7 @@ for how it's enforced, and test_backend.py for proof it's actually enforced.
 """
 import datetime
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
+    Boolean, Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 from .database import Base
@@ -72,7 +72,9 @@ class Facility(Base):
     category = Column(String(60), default="")
     lat = Column(Float, nullable=True)
     lng = Column(Float, nullable=True)
-    template_type = Column(String(30), nullable=True)  # 'mall' | 'restaurant' | null (general)
+    template_type = Column(String(30), nullable=True)  # see FACILITY_TYPES in schemas.py; null = general
+    phone = Column(String(60), default="")  # front desk; guests can tap to call
+    language = Column(String(20), default="")  # of the facility's own text, e.g. "fr"; picks the voice
 
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
@@ -81,6 +83,9 @@ class Facility(Base):
     directory_items = relationship("DirectoryItem", back_populates="facility", cascade="all, delete-orphan")
     staff = relationship("StaffMember", back_populates="facility", cascade="all, delete-orphan")
     cautions = relationship("Caution", back_populates="facility", cascade="all, delete-orphan")
+    happenings = relationship("Happening", cascade="all, delete-orphan")
+    guides = relationship("Guide", cascade="all, delete-orphan")
+    products = relationship("Product", cascade="all, delete-orphan")
 
 
 class DirectoryItem(Base):
@@ -97,11 +102,31 @@ class DirectoryItem(Base):
     description = Column(Text, default="")
     status = Column(String(20), nullable=True)  # available | busy | open | null
     icon = Column(String(40), default="door")
+    shop_type = Column(String(80), default="")  # malls: "Fashion", "Bank / ATM"...
+    hours = Column(String(200), default="")
+    phone = Column(String(60), default="")
+    directions = Column(Text, default="")  # written by the facility, one step per line
 
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     facility = relationship("Facility", back_populates="directory_items")
+    products = relationship("Product", cascade="all, delete-orphan")
+
+
+class Product(Base):
+    """Something a shop sells, so visitors can find the item and not just the shop."""
+    __tablename__ = "products"
+
+    id = Column(Integer, primary_key=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=False, index=True)
+    directory_item_id = Column(Integer, ForeignKey("directory_items.id"), nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    price = Column(String(40), default="")  # as the shop writes it, currency included
+    shelf = Column(String(120), default="")  # where in the shop: "Aisle 3, top shelf"
+    in_stock = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class StaffMember(Base):
@@ -141,3 +166,28 @@ class Caution(Base):
     created_at = Column(DateTime, default=utcnow)
 
     facility = relationship("Facility", back_populates="cautions")
+
+
+class Happening(Base):
+    """An event or news item: sales, service times, public meetings, tenders."""
+    __tablename__ = "happenings"
+
+    id = Column(Integer, primary_key=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=False, index=True)
+    type = Column(String(20), nullable=False, default="event")  # event | news | construction | tender
+    title = Column(String(300), nullable=False)
+    date = Column(String(120), default="")
+    description = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Guide(Base):
+    """A how-to for visitors: what to bring, return policy, first visit."""
+    __tablename__ = "guides"
+
+    id = Column(Integer, primary_key=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=False, index=True)
+    title = Column(String(300), nullable=False)
+    category = Column(String(80), default="")
+    description = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)

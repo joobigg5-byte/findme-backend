@@ -1,14 +1,30 @@
 import datetime
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+import hashlib
+import os
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import models, schemas, auth
 from ..database import get_db
 from ..auth import limiter
-from ..email_utils import send_email
+from ..email_utils import email_enabled, send_email
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://find-me.wittyhub.co").rstrip("/")
+
+
+def find_user(email: str, db: Session):
+    """Email addresses are matched without regard to capitals."""
+    return db.query(models.User).filter(func.lower(models.User.email) == email.strip().lower()).first()
+
+
+def token_hash(token: str) -> str:
+    """Only this is stored, so a leaked database holds no usable reset links."""
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 @router.post("/signup", response_model=schemas.TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -20,7 +36,7 @@ def signup(request: Request, payload: schemas.SignupRequest, db: Session = Depen
     onboarding wizard's first step calls. Rate-limited to 5/hour per IP
     to blunt automated account-creation abuse.
     """
-    existing = db.query(models.User).filter(models.User.email == payload.email).first()
+    existing = find_user(payload.email, db)
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists")
 
@@ -30,7 +46,7 @@ def signup(request: Request, payload: schemas.SignupRequest, db: Session = Depen
 
     user = models.User(
         organization_id=org.id,
-        email=payload.email,
+        email=payload.email.lower(),
         hashed_password=auth.hash_password(payload.password),
     )
     db.add(user)
@@ -51,7 +67,7 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db
     field per the OAuth2 spec form fields. Rate-limited to 10/minute per
     IP — generous for real use, tight enough to blunt brute-forcing.
     """
-    user = db.query(models.User).filter(models.User.email == form_data.username).first()
+    user = find_user(form_data.username, db)
     if not user or not auth.verify_password(form_data.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -64,28 +80,39 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db
 
 
 @router.post("/forgot-password", response_model=schemas.MessageResponse)
-@limiter.limit("3/hour")
-def forgot_password(request: Request, payload: schemas.ForgotPasswordRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/hour")
+def forgot_password(
+    request: Request,
+    payload: schemas.ForgotPasswordRequest,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
-    Always returns the same message whether or not the email exists —
-    that's deliberate, so this endpoint can't be used to check which
-    emails have accounts. If the email *does* match a user, a real reset
-    token is generated and "sent" (see email_utils.py for the honest
-    caveat on what "sent" means right now).
+    Gives the same answer whether or not the email has an account, so it
+    can't be used to find out who does. The email goes out after the reply
+    for the same reason: otherwise a slower answer would give it away.
     """
-    user = db.query(models.User).filter(models.User.email == payload.email).first()
+    if not email_enabled():
+        raise HTTPException(status_code=503, detail="Password reset isn't switched on yet. Please contact support.")
+    user = find_user(payload.email, db)
     if user:
         token = auth.generate_reset_token()
-        user.reset_token = token
+        user.reset_token = token_hash(token)
         user.reset_token_expires_at = datetime.datetime.utcnow() + datetime.timedelta(
             minutes=auth.RESET_TOKEN_EXPIRE_MINUTES
         )
         db.commit()
-        reset_link = f"https://your-frontend-domain.example/reset-password?token={token}"
-        send_email(
+        # After the # so the token never reaches a web server's logs.
+        link = f"{FRONTEND_URL}/#reset={token}"
+        background.add_task(
+            send_email,
             to=user.email,
             subject="Reset your find-me password",
-            body=f"Click here to reset your password (expires in {auth.RESET_TOKEN_EXPIRE_MINUTES} minutes):\n{reset_link}",
+            body=(
+                f"Someone asked to reset the password for this find-me account.\n\n"
+                f"Choose a new password here (works once, for {auth.RESET_TOKEN_EXPIRE_MINUTES} minutes):\n{link}\n\n"
+                f"If that wasn't you, ignore this email. Your password hasn't changed."
+            ),
         )
     return schemas.MessageResponse(message="If that email has an account, a reset link has been sent.")
 
@@ -93,16 +120,11 @@ def forgot_password(request: Request, payload: schemas.ForgotPasswordRequest, db
 @router.post("/reset-password", response_model=schemas.MessageResponse)
 @limiter.limit("10/hour")
 def reset_password(request: Request, payload: schemas.ResetPasswordRequest, db: Session = Depends(get_db)):
-    user = (
-        db.query(models.User)
-        .filter(models.User.reset_token == payload.token)
-        .first()
-    )
+    user = db.query(models.User).filter(models.User.reset_token == token_hash(payload.token)).first()
     if not user or not user.reset_token_expires_at or user.reset_token_expires_at < datetime.datetime.utcnow():
-        raise HTTPException(status_code=400, detail="That reset link is invalid or has expired")
-
+        raise HTTPException(status_code=400, detail="That reset link has expired or was already used")
     user.hashed_password = auth.hash_password(payload.new_password)
     user.reset_token = None
     user.reset_token_expires_at = None
     db.commit()
-    return schemas.MessageResponse(message="Password updated. You can now log in with your new password.")
+    return schemas.MessageResponse(message="Password updated. You can now sign in.")

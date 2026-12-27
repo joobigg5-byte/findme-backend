@@ -10,15 +10,17 @@ Then visit http://localhost:8000/docs for live, interactive API docs
 import logging
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from slowapi.errors import RateLimitExceeded
 from slowapi import _rate_limit_exceeded_handler
+from sqlalchemy import text
 
-from . import models
-from .database import engine
+from .database import IS_SQLITE, engine, prepare_database
 from .auth import limiter
-from .routers import auth, facilities, directory, staff, cautions
+from .email_utils import email_enabled
+from .routers import auth, facilities, directory, staff, cautions, content, products
 
 # Structured logging to stdout — every real host (Render included) captures
 # stdout automatically and shows it in a log dashboard, no extra service
@@ -29,12 +31,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("findme")
 
-models.Base.metadata.create_all(bind=engine)
+_added = prepare_database()
+if _added:
+    logger.info("Upgraded the database, added: %s", ", ".join(_added))
 
 app = FastAPI(
     title="find-me API",
     description="Backend for find-me — multi-tenant facility wayfinding and directory.",
-    version="0.1.0",
+    version="1.2.0",
 )
 
 app.state.limiter = limiter
@@ -57,16 +61,36 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
 app.include_router(auth.router)
 app.include_router(facilities.router)
 app.include_router(directory.router)
 app.include_router(staff.router)
 app.include_router(cautions.router)
+app.include_router(content.happenings)
+app.include_router(content.guides)
+app.include_router(products.router)
 
 
 @app.get("/health")
-def health_check():
-    return {"status": "ok"}
+def health_check(response: Response):
+    """Checks the database too, and says whether data will survive a restart."""
+    storage = "temporary (sqlite)" if IS_SQLITE else "permanent (postgres)"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Health check could not reach the database")
+        response.status_code = 503
+        return {"status": "error", "database": "unreachable", "storage": storage}
+    return {
+        "status": "ok",
+        "version": app.version,
+        "database": "connected",
+        "storage": storage,
+        "email": "on" if email_enabled() else "off (set RESEND_API_KEY)",
+    }
 
 
 @app.on_event("startup")

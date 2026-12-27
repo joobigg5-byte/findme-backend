@@ -34,7 +34,7 @@ def create_facility(
     existing = db.query(models.Facility).filter(models.Facility.slug == payload.slug).first()
     if existing:
         raise HTTPException(status_code=400, detail="That slug is already taken — try another")
-    facility = models.Facility(organization_id=current_user.organization_id, **payload.model_dump())
+    facility = models.Facility(organization_id=current_user.organization_id, **payload.model_dump(exclude_unset=True))
     db.add(facility)
     db.commit()
     db.refresh(facility)
@@ -93,6 +93,10 @@ def delete_facility(
     db: Session = Depends(get_db),
 ):
     facility = get_owned_facility(facility_id, current_user, db)
+    # Staff point at directory items; Postgres won't drop those while they do.
+    db.query(models.StaffMember).filter(models.StaffMember.facility_id == facility.id).update(
+        {"dest_directory_item_id": None}
+    )
     db.delete(facility)
     db.commit()
     return None

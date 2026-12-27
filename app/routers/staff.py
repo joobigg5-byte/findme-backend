@@ -18,6 +18,17 @@ def _to_out(s: models.StaffMember) -> schemas.StaffOut:
     )
 
 
+def _check_desk(item_id, facility_id: int, db: Session) -> None:
+    """A staff member's desk must be a directory item in the same facility."""
+    if item_id is None:
+        return
+    found = db.query(models.DirectoryItem.id).filter(
+        models.DirectoryItem.id == item_id, models.DirectoryItem.facility_id == facility_id
+    ).first()
+    if not found:
+        raise HTTPException(status_code=400, detail="That desk is not in this facility's directory")
+
+
 @router.get("", response_model=List[schemas.StaffOut])
 def list_staff(facility_id: int, db: Session = Depends(get_db)):
     """Public — guests browsing Get-Me → People see this."""
@@ -33,7 +44,8 @@ def create_staff(
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)
-    data = payload.model_dump()
+    data = payload.model_dump(exclude_none=True)
+    _check_desk(data.get("dest_directory_item_id"), facility_id, db)
     handles = data.pop("handles")
     member = models.StaffMember(facility_id=facility_id, handles_json=json.dumps(handles), **data)
     db.add(member)
@@ -59,6 +71,7 @@ def update_staff(
     if not member:
         raise HTTPException(status_code=404, detail="Staff member not found")
     data = payload.model_dump(exclude_unset=True)
+    _check_desk(data.get("dest_directory_item_id"), facility_id, db)
     if "handles" in data:
         member.handles_json = json.dumps(data.pop("handles"))
     for field, value in data.items():

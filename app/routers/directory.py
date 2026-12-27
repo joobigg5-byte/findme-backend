@@ -23,11 +23,43 @@ def create_directory_item(
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)  # raises 404 if not owned
-    item = models.DirectoryItem(facility_id=facility_id, **payload.model_dump())
+    item = models.DirectoryItem(facility_id=facility_id, **payload.model_dump(exclude_unset=True))
     db.add(item)
     db.commit()
     db.refresh(item)
     return item
+
+
+@router.post("/bulk", response_model=schemas.BulkResult, status_code=status.HTTP_201_CREATED)
+def import_directory(
+    facility_id: int,
+    payload: schemas.BulkImport,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Adds a whole list at once (a mall's tenant spreadsheet). All or nothing,
+    and entries already present are skipped, so re-uploading is safe.
+    """
+    get_owned_facility(facility_id, current_user, db)
+
+    def key(name, floor, room):
+        return tuple((v or "").strip().lower() for v in (name, floor, room))
+
+    rows = db.query(models.DirectoryItem.name, models.DirectoryItem.floor, models.DirectoryItem.room).filter(
+        models.DirectoryItem.facility_id == facility_id
+    )
+    seen = {key(*row) for row in rows}
+    added = 0
+    for item in payload.items:
+        k = key(item.name, item.floor, item.room)
+        if k in seen:
+            continue
+        seen.add(k)
+        db.add(models.DirectoryItem(facility_id=facility_id, **item.model_dump(exclude_unset=True)))
+        added += 1
+    db.commit()
+    return schemas.BulkResult(added=added, skipped=len(payload.items) - added)
 
 
 @router.put("/{item_id}", response_model=schemas.DirectoryItemOut)
@@ -68,6 +100,11 @@ def delete_directory_item(
     )
     if not item:
         raise HTTPException(status_code=404, detail="Directory item not found")
+    # Staff can point at this item as their desk. Postgres refuses the delete
+    # while they do (SQLite silently allowed it), so clear those links first.
+    db.query(models.StaffMember).filter(
+        models.StaffMember.dest_directory_item_id == item_id
+    ).update({"dest_directory_item_id": None})
     db.delete(item)
     db.commit()
     return None
