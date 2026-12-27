@@ -262,6 +262,39 @@ def main():
         requests.post(f"{F}/{kind}", headers=headers_a, json=body)
 
     # ---------- PASSWORD RESET FLOW ----------
+    # ---------- MAP ----------
+    r = requests.post(f"{BASE}/auth/signup", json={"organization_name": "Maps", "email": "maps@example.com", "password": "password123"})
+    mh = {"Authorization": "Bearer " + r.json()["access_token"]}
+    fid = requests.post(f"{BASE}/facilities", headers=mh, json={"slug": "map-arena", "name": "Map Arena", "template_type": "venue"}).json()["id"]
+    fid2 = requests.post(f"{BASE}/facilities", headers=mh, json={"slug": "map-two", "name": "Two"}).json()["id"]
+    box = requests.post(f"{BASE}/facilities/{fid}/directory", headers=mh, json={"name": "Box 1", "floor": "wrong"}).json()["id"]
+    url = f"{BASE}/facilities/{fid}/map"
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
+    ok("no map yet", requests.get(url).json() == {"version": 0, "data": None})
+    r = requests.post(url + "/images", headers=mh, data=png)
+    img = r.json().get("id")
+    g = requests.get(f"{url}/images/{img}")
+    ok("a plan is stored byte for byte", r.status_code == 201 and g.content == png and g.headers["content-type"] == "image/png" and "immutable" in g.headers["cache-control"], r.text)
+    ok("a plan needs a sign-in", requests.post(url + "/images", data=png).status_code == 401)
+    ok("an SVG or web page is not a plan", all(requests.post(url + "/images", headers=mh, data=d).status_code == 400 for d in (b"<svg onload=alert(1)>", b"<html>", b"")))
+    ok("a huge plan is refused", requests.post(url + "/images", headers=mh, data=png + b"0" * (5 << 20)).status_code == 413)
+    ok("a plan can't be read through another facility", requests.get(f"{BASE}/facilities/{fid2}/map/images/{img}").status_code == 404)
+    level = {"id": "l1", "name": "Club Level", "image": img, "w": 1000, "h": 700}
+    data = {"levels": [level], "points": [{"id": "a", "l": "l1", "x": 0, "y": 0, "kind": "entrance", "name": "Gate A"}, {"id": "b", "l": "l1", "x": 9, "y": 9}, {"id": "c", "l": "gone", "x": 1, "y": 1}],
+            "links": [["a", "b"], ["a", "c"], ["a", "a"]], "pins": {str(box): {"l": "l1", "x": 5, "y": 5}, "999999": {"l": "l1", "x": 1, "y": 1}}}
+    save = lambda version, d, headers=mh, u=url: requests.put(u, headers=headers, json={"version": version, "data": d})
+    r = save(0, data); m = r.json()
+    ok("the map is saved and loose ends dropped", r.status_code == 200 and m["version"] == 1 and m["data"]["links"] == [["a", "b"]] and len(m["data"]["points"]) == 2 and list(m["data"]["pins"]) == [str(box)], r.text)
+    ok("anyone can read it", requests.get(url).json() == m)
+    ok("a pin sets the entry's floor", requests.get(f"{BASE}/facilities/{fid}/directory").json()[0]["floor"] == "Club Level")
+    ok("an out-of-date save is refused", save(0, data).status_code == 409 and save(1, data).status_code == 200)
+    ok("saving needs the owner", save(2, data, headers={}).status_code == 401)
+    ok("another facility's plan can't be used", save(0, {"levels": [level]}, u=f"{BASE}/facilities/{fid2}/map").json()["data"]["levels"][0]["image"] is None)
+    ok("bad positions are refused", requests.put(url, headers={**mh, "content-type": "application/json"}, data='{"version":2,"data":{"levels":[{"id":"l1","name":"A","w":1000,"h":700}],"points":[{"id":"a","l":"l1","x":1e9,"y":0}]}}').status_code == 422)
+    ok("an unused plan is cleaned up", save(2, {**data, "levels": [{**level, "image": None}]}).status_code == 200 and requests.get(f"{url}/images/{img}").status_code == 404)
+    requests.post(url + "/images", headers=mh, data=png)
+    ok("a mapped facility can be deleted", requests.delete(f"{BASE}/facilities/{fid}", headers=mh).status_code == 204 and requests.get(url).json()["version"] == 0)
+
     # ---------- GOODS ----------
     r = requests.post(f"{BASE}/auth/signup", json={"organization_name": "Goods", "email": "goods@example.com", "password": "password123"})
     gh = {"Authorization": "Bearer " + r.json()["access_token"]}

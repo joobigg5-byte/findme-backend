@@ -13,7 +13,7 @@ for how it's enforced, and test_backend.py for proof it's actually enforced.
 """
 import datetime
 from sqlalchemy import (
-    Boolean, Column, Integer, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
+    Boolean, Column, Integer, LargeBinary, String, Text, Float, ForeignKey, DateTime, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 from .database import Base
@@ -85,6 +85,8 @@ class Facility(Base):
     cautions = relationship("Caution", back_populates="facility", cascade="all, delete-orphan")
     happenings = relationship("Happening", cascade="all, delete-orphan")
     guides = relationship("Guide", cascade="all, delete-orphan")
+    map = relationship("FacilityMap", cascade="all, delete-orphan", uselist=False)
+    map_images = relationship("MapImage", cascade="all, delete-orphan")
     products = relationship("Product", cascade="all, delete-orphan")
 
 
@@ -112,6 +114,31 @@ class DirectoryItem(Base):
 
     facility = relationship("Facility", back_populates="directory_items")
     products = relationship("Product", cascade="all, delete-orphan")
+
+
+class FacilityMap(Base):
+    """
+    Levels, walkways and where each directory entry is, as one JSON document
+    (schemas.MapData). The app works out every route from it.
+    """
+    __tablename__ = "facility_maps"
+
+    id = Column(Integer, primary_key=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=False, unique=True)
+    version = Column(Integer, nullable=False, default=1)
+    data = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class MapImage(Base):
+    """The floor plan drawn behind a level."""
+    __tablename__ = "map_images"
+
+    id = Column(Integer, primary_key=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=False, index=True)
+    mime = Column(String(40), nullable=False)
+    content = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
 
 
 class Product(Base):

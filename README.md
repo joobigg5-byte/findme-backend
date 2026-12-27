@@ -24,6 +24,8 @@ organization's data (all three were blocked and verified — see
   airport or station, museum, stadium, office
 - Bulk import: `POST /facilities/{id}/directory/bulk`, up to 2,000 entries, all
   or nothing, skipping entries already listed
+- Map: `/facilities/{id}/map` holds levels, walkways and pins as one versioned
+  document; the app works out routes from it. Plans are at `/map/images`
 - Goods finder: `/facilities/{id}/products`, up to 20,000 items per facility.
   `/products/bulk` adds or updates, so re-uploading a sheet refreshes prices
 - Older databases gain any missing tables and columns on startup; data is kept
@@ -129,6 +131,7 @@ backend/
       staff.py            Staff CRUD, nested under a facility
       cautions.py          Live notices, nested under a facility
       products.py          Goods sold by each shop
+      maps.py              Floor plans, walkways and pins
       content.py           Updates and visitor guides, nested under a facility
   test_backend.py         Real test suite — run it against a live server
   requirements.txt

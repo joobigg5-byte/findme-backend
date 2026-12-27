@@ -4,7 +4,7 @@ FastAPI uses these for automatic request validation and for generating the
 live OpenAPI docs at /docs.
 """
 import datetime
-from typing import Annotated, List, Optional
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field
 
 # Text columns can hold NULL; send guests an empty string instead.
@@ -175,6 +175,58 @@ class ProductBulk(BaseModel):
 class ProductBulkResult(BaseModel):
     added: int
     updated: int
+
+
+# ---------- Map ----------
+
+MapId = Annotated[str, Field(pattern=r"^[a-z0-9]{1,16}$")]
+Coord = Annotated[float, Field(ge=-20000, le=20000, allow_inf_nan=False)]
+Side = Annotated[float, Field(ge=10, le=10000, allow_inf_nan=False)]
+
+
+class MapLevel(BaseModel):
+    id: MapId
+    name: str = Field(..., min_length=1, max_length=60)  # matches the floor of its entries
+    image: Optional[int] = None
+    w: Side
+    h: Side
+    metres: Optional[float] = Field(None, gt=0, le=1000, allow_inf_nan=False)  # per map unit
+
+
+class MapPoint(BaseModel):
+    id: MapId
+    l: MapId
+    x: Coord
+    y: Coord
+    kind: Literal["walk", "entrance", "lift", "stairs", "escalator"] = "walk"
+    name: str = Field("", max_length=80)
+
+
+class MapPin(BaseModel):
+    l: MapId
+    x: Coord
+    y: Coord
+
+
+class MapData(BaseModel):
+    levels: List[MapLevel] = Field([], max_length=100)
+    points: List[MapPoint] = Field([], max_length=20000)
+    links: List[Tuple[MapId, MapId]] = Field([], max_length=40000)
+    pins: Dict[int, MapPin] = Field({}, max_length=20000)  # directory entry id -> place
+
+
+class MapSave(BaseModel):
+    version: int  # the version being replaced; 0 for the first save
+    data: MapData
+
+
+class MapOut(BaseModel):
+    version: int = 0
+    data: Optional[MapData] = None
+
+
+class MapImageOut(BaseModel):
+    id: int
 
 
 # ---------- Staff ----------
