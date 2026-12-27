@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from .. import auth, models, schemas
 from ..database import get_db
-from .facilities import get_owned_facility
+from .facilities import get_editor, get_owned_facility
 
 router = APIRouter(prefix="/facilities/{facility_id}/products", tags=["products"])
 
@@ -41,7 +41,7 @@ def list_products(facility_id: int, db: Session = Depends(get_db)):
 def save_products(
     facility_id: int,
     payload: schemas.ProductBulk,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     """
@@ -78,7 +78,7 @@ def update_product(
     facility_id: int,
     product_id: int,
     payload: schemas.ProductUpdate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)
@@ -97,7 +97,7 @@ def update_product(
 def delete_product(
     facility_id: int,
     product_id: int,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)

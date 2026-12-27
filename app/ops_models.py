@@ -1,0 +1,366 @@
+"""
+Get-Me operations: everything a building does day to day.
+
+Every table carries facility_id, and every query in routers/ops_*.py filters
+on it. Deleting a facility removes its rows (ON DELETE CASCADE); deleting a
+directory entry only blanks the link to it.
+"""
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint
+
+from .database import Base
+from .models import utcnow
+
+
+def _facility(unique=False):
+    return Column(Integer, ForeignKey("facilities.id", ondelete="CASCADE"), nullable=False, index=True, unique=unique)
+
+
+def _place():
+    return Column(Integer, ForeignKey("directory_items.id", ondelete="SET NULL"), nullable=True)
+
+
+class OpsConfig(Base):
+    """One facility's Get-Me set-up, as JSON (see ops_core.DEFAULTS)."""
+    __tablename__ = "ops_config"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility(unique=True)
+    data = Column(Text, nullable=False)
+    job_no = Column(Integer, nullable=False, default=0)
+    tidied_on = Column(Date, nullable=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class Member(Base):
+    """Someone who works in the building and signs in to Get-Me."""
+    __tablename__ = "ops_members"
+    __table_args__ = (UniqueConstraint("facility_id", "login", name="uq_ops_member_login"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    name = Column(String(120), nullable=False)
+    login = Column(String(120), nullable=False)  # phone, email or staff number, lower case
+    role = Column(String(20), nullable=False, default="staff")  # manager | staff | tenant
+    team = Column(String(60), default="")
+    place_id = _place()  # a tenant's own shop or office
+    hashed_password = Column(String(255), nullable=True)  # null until they accept the invite
+    invite_hash = Column(String(64), nullable=True, index=True)
+    invite_until = Column(DateTime, nullable=True)
+    token_no = Column(Integer, nullable=False, default=0)  # raising it signs every phone out
+    active = Column(Boolean, nullable=False, default=True)
+    on_duty = Column(Boolean, nullable=False, default=False)
+    duty_since = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class OpsFile(Base):
+    __tablename__ = "ops_files"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    mime = Column(String(40), nullable=False)
+    content = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Job(Base):
+    """Anything someone has to deal with: a visitor's request, a fault, an incident, a task."""
+    __tablename__ = "ops_jobs"
+    __table_args__ = (Index("ix_ops_jobs_open", "facility_id", "status"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    number = Column(Integer, nullable=False)
+    kind = Column(String(20), nullable=False, default="request")  # request | incident | task | tenant | lost | feedback
+    category = Column(String(60), default="")
+    title = Column(String(200), nullable=False)
+    detail = Column(Text, default="")
+    place_id = _place()
+    place_text = Column(String(160), default="")
+    priority = Column(String(10), nullable=False, default="normal")  # low | normal | high | urgent
+    status = Column(String(12), nullable=False, default="new")  # new | accepted | working | waiting | done | cancelled
+    team = Column(String(60), default="")
+    assignee_id = Column(Integer, ForeignKey("ops_members.id", ondelete="SET NULL"), nullable=True)
+    source = Column(String(12), nullable=False, default="staff")  # visitor | staff | tenant | checklist
+    code = Column(String(40), nullable=False, unique=True)  # the visitor's private key to this job
+    by_name = Column(String(120), default="")
+    by_key = Column(String(20), default="")
+    contact = Column(String(160), default="")
+    photo_id = Column(Integer, ForeignKey("ops_files.id", ondelete="SET NULL"), nullable=True)
+    due_at = Column(DateTime, nullable=True)
+    escalated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    accepted_at = Column(DateTime, nullable=True)
+    done_at = Column(DateTime, nullable=True)
+    rating = Column(Integer, nullable=True)
+    rating_note = Column(String(500), default="")
+
+
+class JobEvent(Base):
+    __tablename__ = "ops_job_events"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    job_id = Column(Integer, ForeignKey("ops_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    at = Column(DateTime, default=utcnow)
+    who = Column(String(120), default="")
+    kind = Column(String(12), nullable=False, default="note")  # note | status
+    text = Column(Text, default="")
+    public = Column(Boolean, nullable=False, default=False)  # the visitor sees it too
+    photo_id = Column(Integer, ForeignKey("ops_files.id", ondelete="SET NULL"), nullable=True)
+
+
+class Resource(Base):
+    """Something that can be booked: a room, a person's time, tables, a service."""
+    __tablename__ = "ops_resources"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    name = Column(String(160), nullable=False)
+    kind = Column(String(12), nullable=False, default="room")  # room | person | table | service
+    place_id = _place()
+    info = Column(String(600), default="")
+    minutes = Column(Integer, nullable=False, default=60)
+    capacity = Column(Integer, nullable=False, default=1)  # bookings at the same time
+    seats = Column(Integer, nullable=False, default=10)  # most people in one booking
+    hours_json = Column(Text, nullable=False)  # {"0": [["09:00","17:00"]], ...} Monday is 0
+    ahead_days = Column(Integer, nullable=False, default=30)
+    approval = Column(Boolean, nullable=False, default=False)
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Booking(Base):
+    __tablename__ = "ops_bookings"
+    __table_args__ = (Index("ix_ops_bookings_slot", "resource_id", "start_at"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    resource_id = Column(Integer, ForeignKey("ops_resources.id", ondelete="CASCADE"), nullable=False)
+    start_at = Column(DateTime, nullable=False, index=True)  # UTC
+    end_at = Column(DateTime, nullable=False)
+    name = Column(String(120), nullable=False)
+    contact = Column(String(160), default="")
+    people = Column(Integer, nullable=False, default=1)
+    note = Column(String(1000), default="")
+    status = Column(String(12), nullable=False, default="confirmed")  # pending | confirmed | declined | cancelled | arrived | noshow
+    code = Column(String(40), nullable=False, unique=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Line(Base):
+    """A waiting line people join from their phone."""
+    __tablename__ = "ops_lines"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    name = Column(String(120), nullable=False)
+    prefix = Column(String(3), nullable=False, default="A")
+    place_id = _place()
+    info = Column(String(600), default="")
+    open = Column(Boolean, nullable=False, default=False)
+    avg_seconds = Column(Integer, nullable=False, default=300)
+    last_no = Column(Integer, nullable=False, default=0)
+    day = Column(Date, nullable=True)  # numbers start again each day
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Ticket(Base):
+    __tablename__ = "ops_tickets"
+    __table_args__ = (Index("ix_ops_tickets_line", "line_id", "status"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    line_id = Column(Integer, ForeignKey("ops_lines.id", ondelete="CASCADE"), nullable=False)
+    label = Column(String(12), nullable=False)
+    name = Column(String(120), default="")
+    status = Column(String(12), nullable=False, default="waiting")  # waiting | called | done | noshow | left
+    counter = Column(String(40), default="")
+    served_by = Column(String(120), default="")
+    code = Column(String(40), nullable=False, unique=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    called_at = Column(DateTime, nullable=True)
+    done_at = Column(DateTime, nullable=True)
+
+
+class Visit(Base):
+    __tablename__ = "ops_visits"
+    __table_args__ = (Index("ix_ops_visits_status", "facility_id", "status"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    name = Column(String(120), nullable=False)
+    company = Column(String(120), default="")
+    contact = Column(String(160), default="")
+    host = Column(String(120), default="")
+    host_member_id = Column(Integer, ForeignKey("ops_members.id", ondelete="SET NULL"), nullable=True)
+    place_id = _place()
+    purpose = Column(String(300), default="")
+    status = Column(String(12), nullable=False, default="expected")  # expected | waiting | inside | left | refused
+    expected_at = Column(DateTime, nullable=True)
+    in_at = Column(DateTime, nullable=True)
+    out_at = Column(DateTime, nullable=True)
+    code = Column(String(40), nullable=False, unique=True)
+    by_name = Column(String(120), default="")
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Permit(Base):
+    """A contractor's permission to do work in the building."""
+    __tablename__ = "ops_permits"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    number = Column(Integer, nullable=False)
+    kind = Column(String(30), nullable=False)
+    company = Column(String(160), nullable=False)
+    person = Column(String(120), nullable=False)
+    contact = Column(String(160), nullable=False)
+    place_id = _place()
+    place_text = Column(String(160), default="")
+    work = Column(Text, nullable=False)
+    start_at = Column(DateTime, nullable=False)
+    end_at = Column(DateTime, nullable=False)
+    insured_until = Column(Date, nullable=True)
+    safety = Column(Text, default="")
+    status = Column(String(12), nullable=False, default="requested")  # requested | approved | declined | active | closed
+    note = Column(String(1000), default="")
+    decided_by = Column(String(120), default="")
+    decided_at = Column(DateTime, nullable=True)
+    code = Column(String(40), nullable=False, unique=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Checklist(Base):
+    __tablename__ = "ops_checklists"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    name = Column(String(160), nullable=False)
+    team = Column(String(60), default="")
+    place_id = _place()
+    items_json = Column(Text, nullable=False)
+    repeat = Column(String(10), nullable=False, default="daily")  # daily | weekly | monthly
+    on_day = Column(Integer, nullable=False, default=0)  # weekday 0-6, or day of the month
+    due_time = Column(String(5), nullable=False, default="10:00")
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class ChecklistRun(Base):
+    __tablename__ = "ops_checklist_runs"
+    __table_args__ = (UniqueConstraint("checklist_id", "day", name="uq_ops_run_day"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    checklist_id = Column(Integer, ForeignKey("ops_checklists.id", ondelete="CASCADE"), nullable=False)
+    day = Column(Date, nullable=False)
+    due_at = Column(DateTime, nullable=False)
+    items_json = Column(Text, nullable=False)  # [{"t": text, "s": "", "by": name, "job": number}]
+    done_at = Column(DateTime, nullable=True)
+    done_by = Column(String(120), default="")
+
+
+class FoundItem(Base):
+    __tablename__ = "ops_found"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    what = Column(String(200), nullable=False)
+    detail = Column(String(1000), default="")  # staff only: used to check who really owns it
+    place_text = Column(String(160), default="")
+    kept_at = Column(String(160), default="")
+    photo_id = Column(Integer, ForeignKey("ops_files.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(12), nullable=False, default="kept")  # kept | returned | passed
+    given_to = Column(String(200), default="")
+    by_name = Column(String(120), default="")
+    created_at = Column(DateTime, default=utcnow)
+    closed_at = Column(DateTime, nullable=True)
+    closed_by = Column(String(120), default="")
+
+
+class Post(Base):
+    """A message from management to the people who work here."""
+    __tablename__ = "ops_posts"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    title = Column(String(200), nullable=False)
+    text = Column(Text, default="")
+    audience = Column(String(70), nullable=False, default="all")  # all | staff | tenants | team:<name>
+    confirm = Column(Boolean, nullable=False, default=False)
+    by_name = Column(String(120), default="")
+    created_at = Column(DateTime, default=utcnow)
+
+
+class PostRead(Base):
+    __tablename__ = "ops_post_reads"
+    __table_args__ = (UniqueConstraint("post_id", "who_key", name="uq_ops_post_read"),)
+    id = Column(Integer, primary_key=True)
+    post_id = Column(Integer, ForeignKey("ops_posts.id", ondelete="CASCADE"), nullable=False, index=True)
+    who_key = Column(String(20), nullable=False)
+    name = Column(String(120), default="")
+    at = Column(DateTime, default=utcnow)
+
+
+class ChatMessage(Base):
+    __tablename__ = "ops_messages"
+    __table_args__ = (Index("ix_ops_messages_channel", "facility_id", "channel", "id"),)
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    channel = Column(String(70), nullable=False, default="all")  # all | team:<name>
+    who_key = Column(String(20), nullable=False)
+    who = Column(String(120), default="")
+    text = Column(Text, default="")
+    photo_id = Column(Integer, ForeignKey("ops_files.id", ondelete="SET NULL"), nullable=True)
+    at = Column(DateTime, default=utcnow)
+
+
+class Shift(Base):
+    __tablename__ = "ops_shifts"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    member_id = Column(Integer, ForeignKey("ops_members.id", ondelete="CASCADE"), nullable=False)
+    start_at = Column(DateTime, nullable=False, index=True)
+    end_at = Column(DateTime, nullable=False)
+    post = Column(String(120), default="")
+
+
+class Handover(Base):
+    __tablename__ = "ops_handovers"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    by_name = Column(String(120), default="")
+    team = Column(String(60), default="")
+    text = Column(Text, default="")
+    facts_json = Column(Text, default="{}")
+    at = Column(DateTime, default=utcnow)
+
+
+class Emergency(Base):
+    __tablename__ = "ops_emergencies"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    kind = Column(String(12), nullable=False)  # evacuate | inside | lockdown | medical | other
+    drill = Column(Boolean, nullable=False, default=False)
+    message = Column(String(600), default="")
+    started_at = Column(DateTime, default=utcnow)
+    started_by = Column(String(120), default="")
+    ended_at = Column(DateTime, nullable=True)
+    ended_by = Column(String(120), default="")
+
+
+class EmergencyEvent(Base):
+    __tablename__ = "ops_emergency_events"
+    id = Column(Integer, primary_key=True)
+    emergency_id = Column(Integer, ForeignKey("ops_emergencies.id", ondelete="CASCADE"), nullable=False, index=True)
+    at = Column(DateTime, default=utcnow)
+    who = Column(String(120), default="")
+    who_key = Column(String(20), default="")
+    kind = Column(String(10), nullable=False, default="log")  # log | update (public) | safe | help
+    text = Column(String(600), default="")
+
+
+class PushSub(Base):
+    """A phone that asked for alerts."""
+    __tablename__ = "ops_push_subs"
+    id = Column(Integer, primary_key=True)
+    facility_id = _facility()
+    who_key = Column(String(50), nullable=False, index=True)  # o<user> | m<member> | c<visitor code>
+    endpoint = Column(String(700), nullable=False, unique=True)
+    p256dh = Column(String(200), nullable=False)
+    auth = Column(String(60), nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class OpsSecret(Base):
+    """The key that signs phone alerts. Made once, on first use."""
+    __tablename__ = "ops_secrets"
+    name = Column(String(40), primary_key=True)
+    value = Column(Text, nullable=False)

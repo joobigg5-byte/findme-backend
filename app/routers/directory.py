@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas, auth
 from ..database import get_db
-from .facilities import get_owned_facility
+from .facilities import get_editor, get_owned_facility
 
 router = APIRouter(prefix="/facilities/{facility_id}/directory", tags=["directory"])
 
@@ -19,7 +19,7 @@ def list_directory_items(facility_id: int, db: Session = Depends(get_db)):
 def create_directory_item(
     facility_id: int,
     payload: schemas.DirectoryItemCreate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)  # raises 404 if not owned
@@ -34,7 +34,7 @@ def create_directory_item(
 def import_directory(
     facility_id: int,
     payload: schemas.BulkImport,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     """
@@ -67,7 +67,7 @@ def update_directory_item(
     facility_id: int,
     item_id: int,
     payload: schemas.DirectoryItemUpdate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)
@@ -89,7 +89,7 @@ def update_directory_item(
 def delete_directory_item(
     facility_id: int,
     item_id: int,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)

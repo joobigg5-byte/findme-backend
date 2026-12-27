@@ -137,3 +137,19 @@ backend/
   requirements.txt
   render.yaml               One-click Blueprint deploy config
 ```
+
+## Get-Me operations (2.0)
+
+Everything a building does day to day: requests and jobs, bookings, waiting lines, visitors, work permits,
+lost and found, checklists, shifts, messages, emergencies and reports.
+
+- `app/ops_models.py`: the tables. All are removed with their facility.
+- `app/ops_core.py`: roles, settings, deadlines, "something changed" signals, phone alerts, privacy clean-up.
+- `app/routers/ops_guest.py`: visitors, no account. Each item opens only with its own code.
+- `app/routers/ops_work.py`, `ops_desk.py`: the team. Roles: owner, manager, staff, tenant.
+
+The change signals and rate limits live in memory, so run **one** instance. For more, move both to Redis.
+Overdue jobs are looked for while someone has find-me open; a sleeping free server does not send them.
+The alert signing key is made on first use and kept in `ops_secrets`. Don't delete it: every phone would have to turn alerts on again.
+
+Tests: `python test_backend.py` and `python test_ops.py`, against a running server.

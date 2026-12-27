@@ -2,10 +2,27 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, auth
+from .. import models, ops_core, schemas, auth
 from ..database import get_db
 
 router = APIRouter(prefix="/facilities", tags=["facilities"])
+
+
+class ManagerPass:
+    """Stands in for the owner inside one facility only."""
+
+    def __init__(self, facility: models.Facility):
+        self.organization_id, self.only_facility = facility.organization_id, facility.id
+
+
+def get_editor(token: str = Depends(auth.oauth2_scheme), db: Session = Depends(get_db)):
+    """The owner, or a manager they invited. Use with get_owned_facility."""
+    payload = auth.decode_access_token(token) or {}
+    if payload.get("kind") != "member":
+        return auth.get_current_user(token, db)
+    actor = ops_core.actor_from_token(token, payload.get("fid"), db)
+    actor.need_boss()
+    return ManagerPass(actor.facility)
 
 
 def get_owned_facility(facility_id: int, current_user: models.User, db: Session) -> models.Facility:
@@ -15,6 +32,8 @@ def get_owned_facility(facility_id: int, current_user: models.User, db: Session)
     for a facility that exists but belongs to someone else, so we never
     even confirm that ID exists in another tenant's data.
     """
+    if getattr(current_user, "only_facility", facility_id) != facility_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
     facility = (
         db.query(models.Facility)
         .filter(models.Facility.id == facility_id, models.Facility.organization_id == current_user.organization_id)
@@ -75,7 +94,7 @@ def get_facility_by_slug(slug: str, db: Session = Depends(get_db)):
 def update_facility(
     facility_id: int,
     payload: schemas.FacilityUpdate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     facility = get_owned_facility(facility_id, current_user, db)

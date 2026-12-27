@@ -20,7 +20,8 @@ from sqlalchemy import text
 from .database import IS_SQLITE, engine, prepare_database
 from .auth import limiter
 from .email_utils import email_enabled
-from .routers import auth, facilities, directory, staff, cautions, content, products, maps
+from . import ops_models  # noqa: F401  (its tables must exist before prepare_database)
+from .routers import auth, facilities, directory, staff, cautions, content, products, maps, ops_guest, ops_work, ops_desk
 
 # Structured logging to stdout — every real host (Render included) captures
 # stdout automatically and shows it in a log dashboard, no extra service
@@ -38,7 +39,7 @@ if _added:
 app = FastAPI(
     title="find-me API",
     description="Backend for find-me — multi-tenant facility wayfinding and directory.",
-    version="1.3.0",
+    version="2.0.0",
 )
 
 app.state.limiter = limiter
@@ -72,6 +73,9 @@ app.include_router(content.happenings)
 app.include_router(content.guides)
 app.include_router(products.router)
 app.include_router(maps.router)
+app.include_router(ops_guest.router)
+app.include_router(ops_work.router)
+app.include_router(ops_desk.router)
 
 
 @app.get("/health")

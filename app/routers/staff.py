@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas, auth
 from ..database import get_db
-from .facilities import get_owned_facility
+from .facilities import get_editor, get_owned_facility
 
 router = APIRouter(prefix="/facilities/{facility_id}/staff", tags=["staff"])
 
@@ -40,7 +40,7 @@ def list_staff(facility_id: int, db: Session = Depends(get_db)):
 def create_staff(
     facility_id: int,
     payload: schemas.StaffCreate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)
@@ -59,7 +59,7 @@ def update_staff(
     facility_id: int,
     staff_id: int,
     payload: schemas.StaffUpdate,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)
@@ -85,7 +85,7 @@ def update_staff(
 def delete_staff(
     facility_id: int,
     staff_id: int,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     get_owned_facility(facility_id, current_user, db)

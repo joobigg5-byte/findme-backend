@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import auth, models, schemas
 from ..database import get_db
-from .facilities import get_owned_facility
+from .facilities import get_editor, get_owned_facility
 
 
 def _make_router(name: str, model, create_schema, out_schema) -> APIRouter:
@@ -23,7 +23,7 @@ def _make_router(name: str, model, create_schema, out_schema) -> APIRouter:
     def add_entry(
         facility_id: int,
         payload: create_schema,
-        current_user: models.User = Depends(auth.get_current_user),
+        current_user: models.User = Depends(get_editor),
         db: Session = Depends(get_db),
     ):
         get_owned_facility(facility_id, current_user, db)
@@ -37,7 +37,7 @@ def _make_router(name: str, model, create_schema, out_schema) -> APIRouter:
     def remove_entry(
         facility_id: int,
         entry_id: int,
-        current_user: models.User = Depends(auth.get_current_user),
+        current_user: models.User = Depends(get_editor),
         db: Session = Depends(get_db),
     ):
         get_owned_facility(facility_id, current_user, db)

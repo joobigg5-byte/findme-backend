@@ -106,7 +106,7 @@ def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     payload = decode_access_token(token)
-    if payload is None:
+    if payload is None or payload.get("kind"):  # a team member's token is not an owner's
         raise credentials_exception
     user_id = payload.get("sub")
     if user_id is None:

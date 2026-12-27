@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import auth, models, schemas
 from ..database import get_db
-from .facilities import get_owned_facility
+from .facilities import get_editor, get_owned_facility
 
 router = APIRouter(prefix="/facilities/{facility_id}/map", tags=["map"])
 
@@ -37,7 +37,7 @@ def get_map(facility_id: int, db: Session = Depends(get_db)):
 def save_map(
     facility_id: int,
     payload: schemas.MapSave,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     """
@@ -91,7 +91,7 @@ def save_map(
 async def add_image(
     facility_id: int,
     request: Request,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(get_editor),
     db: Session = Depends(get_db),
 ):
     """The picture is the request body."""
