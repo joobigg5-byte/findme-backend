@@ -15,9 +15,9 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .. import models, ops_core as core, ops_models as m, schemas
+from .. import models, ops_core as core, ops_models as m, ops_people as people, schemas
 from ..database import get_db
-from ..ops_core import Actor, get_actor, get_boss, get_crew
+from ..ops_core import Actor, get_actor, get_boss, get_crew, get_head
 from .ops_guest import BookingIn, book, booking_view, permit_view, take_ticket, ticket_view, visit_view
 from .ops_work import HHMM, runs_for
 
@@ -42,7 +42,34 @@ class LinkIn(BaseModel):
     url: str = Field(..., max_length=300, pattern=r"^https?://[^\s\"'<>]+$")
 
 
+class OfficeIn(BaseModel):
+    days: Optional[List[int]] = Field(None, max_length=7)
+    start: Optional[str] = Field(None, pattern=HHMM)
+    end: Optional[str] = Field(None, pattern=HHMM)
+    late_after: Optional[int] = Field(None, ge=0, le=240)
+    place: Optional[Literal["off", "note", "must"]] = None
+    metres: Optional[int] = Field(None, ge=50, le=20000)
+    report: Optional[Literal["daily", "weekly", "off"]] = None
+    report_by: Optional[str] = Field(None, pattern=HHMM)
+    leave_days: Optional[int] = Field(None, ge=0, le=366)
+    holidays: Optional[List[dt.date]] = Field(None, max_length=200)
+
+    @field_validator("days")
+    @classmethod
+    def real_days(cls, v):
+        if v is not None and any(not 0 <= d <= 6 for d in v):
+            raise ValueError("Choose the working days")
+        return sorted(set(v)) if v is not None else v
+
+
+class SafeIn(BaseModel):
+    two_step: Optional[bool] = None
+    sso_only: Optional[bool] = None
+
+
 class ConfigIn(BaseModel):
+    safe: Optional[SafeIn] = None
+    office: Optional[OfficeIn] = None
     on: Optional[bool] = None
     modules: Optional[Dict[Literal[core.MODULES], bool]] = None
     teams: Optional[List[str]] = Field(None, min_length=1, max_length=40)
@@ -89,8 +116,12 @@ def save_config(payload: ConfigIn, actor: Actor = Depends(get_boss), db: Session
     first = db.query(m.OpsConfig.id).filter(m.OpsConfig.facility_id == actor.fid).first() is None
     row = core.ensure_config(actor.facility, db, lock=True)
     _, config = core.load_config(actor.facility, db)
-    data = payload.model_dump(exclude_none=True)
-    for key in ("modules", "minutes"):
+    data = payload.model_dump(exclude_none=True, mode="json")
+    if data.get("safe", {}).get("two_step") and not (actor.member or db.get(models.User, int(actor.key[1:]))).two_step:
+        raise HTTPException(409, "Turn it on for yourself first, or you would lock yourself out")
+    if data.get("safe", {}).get("sso_only") and not config["sso"]["issuer"]:
+        raise HTTPException(409, "Connect your company's sign-in first")
+    for key in ("modules", "minutes", "office", "safe"):
         config[key].update(data.pop(key, {}))
     config.update(data)
     row.data = json.dumps(config)
@@ -100,6 +131,7 @@ def save_config(payload: ConfigIn, actor: Actor = Depends(get_boss), db: Session
     db.commit()
     core.set_live(actor.fid, db)
     core.touch(actor.fid, guest=True)
+    people.forget(actor.fid)
     return config
 
 
@@ -569,18 +601,22 @@ def shifts(start: dt.date, days: int = 7, actor: Actor = Depends(get_crew), db: 
     a, _ = core.day_bounds(start, tz)
     _, b = core.day_bounds(start + dt.timedelta(days=min(max(days, 1), 31) - 1), tz)
     rows = db.query(m.Shift, m.Member).join(m.Member, m.Member.id == m.Shift.member_id).filter(m.Shift.facility_id == actor.fid, m.Shift.start_at < b, m.Shift.end_at > a).order_by(m.Shift.start_at).all()
-    return [{"id": s.id, "member_id": p.id, "name": p.name, "team": p.team or "", "start_at": core.iso(s.start_at), "end_at": core.iso(s.end_at), "post": s.post or "", "mine": actor.key == f"m{p.id}"} for s, p in rows]
+    names = dict(db.query(m.Member.id, m.Member.name).filter(m.Member.facility_id == actor.fid).all())
+    return [{"id": s.id, "member_id": p.id, "name": p.name, "team": p.team or "", "start_at": core.iso(s.start_at), "end_at": core.iso(s.end_at), "post": s.post or "", "mine": actor.key == f"m{p.id}", "offered": bool(s.offered), "taker_id": s.taker_id, "taker": names.get(s.taker_id, "")} for s, p in rows]
 
 
 @router.post("/shifts", status_code=201)
-def add_shift(payload: ShiftIn, background: BackgroundTasks, actor: Actor = Depends(get_boss), db: Session = Depends(get_db)):
+def add_shift(payload: ShiftIn, background: BackgroundTasks, actor: Actor = Depends(get_head), db: Session = Depends(get_db)):
     p = core.get_row(db, m.Member, actor.fid, payload.member_id)
+    if not actor.leads(p):
+        raise HTTPException(403, "They are not in your team")
     a, b = _utc(payload.start_at), _utc(payload.end_at)
     if not dt.timedelta(0) < b - a <= dt.timedelta(hours=24):
         raise HTTPException(422, "Check the start and finish times")
     if db.query(m.Shift.id).filter(m.Shift.member_id == p.id, m.Shift.start_at < b, m.Shift.end_at > a).first():
         raise HTTPException(409, f"{p.name} already has a shift at that time")
     s = core.add(db, m.Shift(facility_id=actor.fid, member_id=p.id, start_at=a, end_at=b, post=payload.post.strip()))
+    people.forget(actor.fid)
     when = core.to_local(a, _tz(actor, db)).strftime("%a %d %b, %H:%M")
     sid = s.id
     db.commit()
@@ -590,10 +626,57 @@ def add_shift(payload: ShiftIn, background: BackgroundTasks, actor: Actor = Depe
 
 
 @router.delete("/shifts/{shift_id}", status_code=204)
-def drop_shift(shift_id: int, actor: Actor = Depends(get_boss), db: Session = Depends(get_db)):
-    db.delete(core.get_row(db, m.Shift, actor.fid, shift_id))
+def drop_shift(shift_id: int, actor: Actor = Depends(get_head), db: Session = Depends(get_db)):
+    s = core.get_row(db, m.Shift, actor.fid, shift_id)
+    if not actor.leads(db.get(m.Member, s.member_id)):
+        raise HTTPException(403, "They are not in your team")
+    db.delete(s)
     db.commit()
+    people.forget(actor.fid)
     core.touch(actor.fid)
+
+
+class SwapIn(BaseModel):
+    step: Literal["offer", "keep", "take", "yes", "no"]
+
+
+@router.post("/shifts/{shift_id}/swap", status_code=204)
+def swap_shift(shift_id: int, payload: SwapIn, background: BackgroundTasks, actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
+    """Someone offers their shift, a colleague takes it, a manager says yes."""
+    s = core.get_row(db, m.Shift, actor.fid, shift_id, lock=True)
+    owner, step, told, text = db.get(m.Member, s.member_id), payload.step, [], ""
+    when = core.to_local(s.start_at, _tz(actor, db)).strftime("%d %b, %H:%M")
+    me = actor.member.id if actor.member else None
+    if step in ("offer", "keep"):
+        if me != s.member_id:
+            raise HTTPException(403, "Only the person on this shift can do that")
+        if s.start_at < core.now():
+            raise HTTPException(409, "This shift has started")
+        s.offered, s.taker_id = step == "offer", None
+        told, text = ([k for k in core.team_keys(db, actor.facility, owner.team or "", managers=False)], f"{owner.name} asks who can take {when}") if s.offered else ([], "")
+    elif step == "take":
+        if not me or me == s.member_id or not s.offered or s.taker_id:
+            raise HTTPException(409, "This shift can't be taken now")
+        if db.query(m.Shift.id).filter(m.Shift.member_id == me, m.Shift.start_at < s.end_at, m.Shift.end_at > s.start_at).first():
+            raise HTTPException(409, "You already work at that time")
+        s.taker_id = me
+        told, text = people.heads(db, actor.facility, owner), f"{actor.name} can take {owner.name}'s shift on {when}. Is that all right?"
+    else:
+        if not actor.leads(owner):
+            raise HTTPException(403, "Ask a manager to do this")
+        taker = db.get(m.Member, s.taker_id) if s.taker_id else None
+        if not taker:
+            raise HTTPException(409, "Nobody has offered to take this shift")
+        if step == "yes":
+            if not taker.active or db.query(m.Shift.id).filter(m.Shift.member_id == taker.id, m.Shift.start_at < s.end_at, m.Shift.end_at > s.start_at).first():
+                raise HTTPException(409, f"{taker.name} can't work at that time any more")
+            s.member_id, s.offered = taker.id, False
+        s.taker_id = None
+        told, text = [f"m{owner.id}", f"m{taker.id}"], f"{when}: {taker.name if step == 'yes' else owner.name} works this shift"
+    db.commit()
+    people.forget(actor.fid)
+    core.touch(actor.fid)
+    background.add_task(core.send_alerts, actor.fid, [k for k in told if k != actor.key], "Shift", text, "shifts=1", f"s{shift_id}")
 
 
 class HandoverIn(BaseModel):
@@ -716,7 +799,7 @@ def today(actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
         "lines": {"waiting": count(m.Ticket, m.Ticket.status == "waiting"), "open": count(m.Line, m.Line.open.is_(True))} if on["queues"] else None,
         "visitors": {"inside": count(m.Visit, m.Visit.status == "inside"), "waiting": count(m.Visit, m.Visit.status == "waiting"), "expected": count(m.Visit, m.Visit.status == "expected", m.Visit.expected_at >= a, m.Visit.expected_at < b)} if on["visitors"] else None,
         "permits": {"requested": count(m.Permit, m.Permit.status == "requested"), "active": count(m.Permit, m.Permit.status == "active")} if on["permits"] else None,
-        "found": count(m.FoundItem, m.FoundItem.status == "kept"), "on_duty": count(m.Member, m.Member.on_duty.is_(True)), "mark": core.marks(actor.fid)["work"],
+        "found": count(m.FoundItem, m.FoundItem.status == "kept"), "on_duty": count(m.Member, m.Member.on_duty.is_(True)), "mark": core.work_mark(actor.fid, actor.key),
     }
 
 

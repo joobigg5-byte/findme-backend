@@ -239,8 +239,8 @@ def main():
     q = next(q for q in call("GET", W + "/posts", token=M)[1] if q["id"] == pid)
     ok("the manager sees who hasn't read it", q["read_by"] == 2 and q["people"] == 3 and q["missing"] == ["Ama"], q)
     ok("a shop can't confirm a staff message", call("POST", W + f"/posts/{pid}/read", token=T)[0] == 404)
-    call("POST", W + "/chat", {"text": "Lift engineer is here"}, S, 201); call("POST", W + "/chat", {"channel": "team:Security", "text": "patrol"}, S, 201)
-    ok("team chat is for that team and the managers", call("GET", W + "/chat", token=C)[1][-1]["text"] == "Lift engineer is here" and call("GET", W + "/chat?channel=team:Security", token=C)[0] == 403 and call("GET", W + "/chat?channel=team:Security", token=M)[0] == 200)
+    call("POST", W + "/chat", {"channel": "all", "text": "Lift engineer is here"}, S, 201); call("POST", W + "/chat", {"channel": "team:Security", "text": "patrol"}, S, 201)
+    ok("team chat is for that team and the managers", call("GET", W + "/chat", token=C)[1]["messages"][-1]["text"] == "Lift engineer is here" and call("GET", W + "/chat?channel=team:Security", token=C)[0] == 403 and call("GET", W + "/chat?channel=team:Security", token=M)[0] == 200)
 
     # ---------- shifts and handover ----------
     st = {"member_id": sec["id"], "start_at": t0.isoformat() + "Z", "end_at": (t0 + dt.timedelta(hours=8)).isoformat() + "Z", "post": "Gate"}

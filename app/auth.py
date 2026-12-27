@@ -78,9 +78,9 @@ def generate_reset_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def create_access_token(user_id: int, organization_id: int) -> str:
+def create_access_token(user_id: int, organization_id: int, token_no: int = 0) -> str:
     expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload = {"sub": str(user_id), "org": organization_id, "exp": expire}
+    payload = {"sub": str(user_id), "org": organization_id, "exp": expire, "n": token_no or 0}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -92,6 +92,7 @@ def decode_access_token(token: str) -> Optional[dict]:
 
 
 def get_current_user(
+    request: Request,
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> models.User:
@@ -112,6 +113,7 @@ def get_current_user(
     if user_id is None:
         raise credentials_exception
     user = db.query(models.User).filter(models.User.id == int(user_id)).first()
-    if user is None:
+    if user is None or (user.token_no or 0) != payload.get("n", 0):
         raise credentials_exception
+    request.state.who = (None, user.organization_id, f"o{user.id}", user.email, "owner")  # for the record of changes
     return user

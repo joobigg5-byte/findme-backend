@@ -2,12 +2,12 @@ import datetime
 import hashlib
 import os
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, auth
+from .. import models, record, safe_login, schemas, auth
 from ..database import get_db
 from ..auth import limiter
 from ..email_utils import email_enabled, send_email
@@ -60,7 +60,7 @@ def signup(request: Request, payload: schemas.SignupRequest, db: Session = Depen
 
 @router.post("/login", response_model=schemas.TokenResponse)
 @limiter.limit("10/minute")
-def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+def login(request: Request, code: str = Form("", max_length=20), form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     """
     Standard OAuth2 password-flow login (this is also what powers the
     'Authorize' button in the /docs page). email goes in the 'username'
@@ -69,13 +69,17 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db
     """
     user = find_user(form_data.username, db)
     if not user or not auth.verify_password(form_data.password, user.hashed_password):
+        if user:
+            record.write(db, "Wrong password", org=user.organization_id, key=f"o{user.id}", who=user.email, role="owner", ip=auth.client_ip(request))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    safe_login.check(db, user, f"o{user.id}", code)
+    record.write(db, "Signed in", org=user.organization_id, key=f"o{user.id}", who=user.email, role="owner", ip=auth.client_ip(request))
     org = db.query(models.Organization).filter(models.Organization.id == user.organization_id).first()
-    token = auth.create_access_token(user_id=user.id, organization_id=user.organization_id)
+    token = auth.create_access_token(user_id=user.id, organization_id=user.organization_id, token_no=user.token_no or 0)
     return schemas.TokenResponse(access_token=token, organization_id=org.id, organization_name=org.name)
 
 
@@ -124,6 +128,7 @@ def reset_password(request: Request, payload: schemas.ResetPasswordRequest, db: 
     if not user or not user.reset_token_expires_at or user.reset_token_expires_at < datetime.datetime.utcnow():
         raise HTTPException(status_code=400, detail="That reset link has expired or was already used")
     user.hashed_password = auth.hash_password(payload.new_password)
+    user.token_no = (user.token_no or 0) + 1  # whoever knew the old password is signed out
     user.reset_token = None
     user.reset_token_expires_at = None
     db.commit()

@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from .. import models, ops_core, schemas, auth
@@ -15,13 +15,14 @@ class ManagerPass:
         self.organization_id, self.only_facility = facility.organization_id, facility.id
 
 
-def get_editor(token: str = Depends(auth.oauth2_scheme), db: Session = Depends(get_db)):
+def get_editor(request: Request, token: str = Depends(auth.oauth2_scheme), db: Session = Depends(get_db)):
     """The owner, or a manager they invited. Use with get_owned_facility."""
     payload = auth.decode_access_token(token) or {}
     if payload.get("kind") != "member":
-        return auth.get_current_user(token, db)
+        return auth.get_current_user(request, token, db)
     actor = ops_core.actor_from_token(token, payload.get("fid"), db)
-    actor.need_boss()
+    ops_core.get_boss(actor, db)
+    request.state.who = (actor.fid, None, actor.key, actor.name, actor.role)  # for the record of changes
     return ManagerPass(actor.facility)
 
 

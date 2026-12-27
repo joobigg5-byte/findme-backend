@@ -47,6 +47,8 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     reset_token = Column(String(255), nullable=True, index=True)
     reset_token_expires_at = Column(DateTime, nullable=True)
+    two_step = Column(Text, nullable=True)  # see safe_login.py
+    token_no = Column(Integer, nullable=True)  # raising it signs every device out
     created_at = Column(DateTime, default=utcnow)
 
     organization = relationship("Organization", back_populates="users")

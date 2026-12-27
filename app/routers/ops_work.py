@@ -10,15 +10,15 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import auth, models, ops_core as core, ops_models as m
+from .. import auth, models, ops_core as core, ops_models as m, ops_people as people, record, safe_login
 from ..auth import limiter
 from ..database import get_db
-from ..ops_core import Actor, get_actor, get_boss, get_crew
-from .ops_guest import PushIn, picture, save_sub
+from ..ops_core import Actor, get_actor, get_boss, get_crew, get_head
+from .ops_guest import PushIn, save_sub
 
 router = APIRouter(prefix="/facilities/{facility_id}/ops/work", tags=["get-me, team"])
 
@@ -30,6 +30,7 @@ INVITE_DAYS = 7
 class LoginIn(BaseModel):
     login: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=1, max_length=200)
+    code: str = Field("", max_length=20)
 
 
 class AcceptIn(BaseModel):
@@ -41,12 +42,22 @@ NOBODY = auth.hash_password(secrets.token_hex(8))  # checked when a name doesn't
 
 
 @router.post("/login")
-@limiter.limit("10/minute")
+@limiter.limit("240/minute")  # a whole company can share one internet address; wrong tries are counted per person below
 def login(request: Request, facility_id: int, payload: LoginIn, db: Session = Depends(get_db)):
     member = db.query(m.Member).filter(m.Member.facility_id == facility_id, m.Member.login == payload.login.strip().lower(), m.Member.active.is_(True)).first()
+    if member and not core.few_tries(f"pw{member.id}", 10, 900):
+        raise HTTPException(429, "Too many wrong passwords. Wait 15 minutes, or ask your manager for a new invitation.")
     good = auth.verify_password(payload.password, member.hashed_password if member and member.hashed_password else NOBODY)
     if not member or not member.hashed_password or not good:
+        if member:
+            core.count_try(f"pw{member.id}")
+            record.write(db, "Wrong password", fid=facility_id, key=f"m{member.id}", who=member.name, role=member.role, ip=auth.client_ip(request))
         raise HTTPException(401, "That name or password isn't right")
+    if core.load_config(core.find_facility(facility_id, db), db)[1]["safe"]["sso_only"] and member.role != "tenant":
+        raise HTTPException(403, "Your company signs in with its own account. Use the company button.")
+    core.clear_tries(f"pw{member.id}")
+    safe_login.check(db, member, f"m{member.id}", payload.code)
+    record.write(db, "Signed in", fid=facility_id, key=f"m{member.id}", who=member.name, role=member.role, ip=auth.client_ip(request))
     return {"token": core.member_token(member), "name": member.name}
 
 
@@ -58,16 +69,18 @@ def _invite(db: Session, facility_id: int, invite: str) -> m.Member:
 
 
 @router.get("/invite/{invite}")
-@limiter.limit("20/minute")
+@limiter.limit("300/minute")
 def see_invite(request: Request, facility_id: int, invite: str, db: Session = Depends(get_db)):
     member = _invite(db, facility_id, invite)
     return {"name": member.name, "login": member.login, "facility": core.find_facility(facility_id, db).name}
 
 
 @router.post("/accept")
-@limiter.limit("10/minute")
+@limiter.limit("300/minute")
 def accept(request: Request, facility_id: int, payload: AcceptIn, db: Session = Depends(get_db)):
     member = _invite(db, facility_id, payload.invite)
+    if member.role != "tenant" and core.load_config(core.find_facility(facility_id, db), db)[1]["safe"]["sso_only"]:
+        raise HTTPException(403, "Your company signs in with its own account. Use the company button.")
     member.hashed_password, member.invite_hash, member.invite_until = auth.hash_password(payload.password), None, None
     member.token_no += 1
     db.commit()
@@ -76,19 +89,21 @@ def accept(request: Request, facility_id: int, payload: AcceptIn, db: Session = 
 
 
 @router.get("/me")
-def me(actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
+def me(background: BackgroundTasks, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
     row, config = core.load_config(actor.facility, db)
     if row:
-        core.tidy(db, actor.facility, config, core.zone(config))
+        for keys, alert in core.tidy(db, actor.facility, config, core.zone(config)) or []:
+            background.add_task(core.send_alerts, actor.fid, keys, **alert)
     if not actor.boss:
         config.pop("minutes", None)
+    config.pop("sso", None)
     unread = 0
     for p in _posts_for(db, actor).limit(100):
         if not db.query(m.PostRead.id).filter(m.PostRead.post_id == p.id, m.PostRead.who_key == actor.key).first():
             unread += 1
-    return {"key": actor.key, "name": actor.name, "role": actor.role, "team": actor.team, "place_id": actor.place_id, "facility": {"id": actor.fid, "name": actor.facility.name, "slug": actor.facility.slug},
+    return {"key": actor.key, "name": actor.name, "role": actor.role, "team": actor.team, "title": (actor.member.title or "") if actor.member else "", "registry": actor.boss or bool(actor.member and actor.member.registry), "place_id": actor.place_id, "facility": {"id": actor.fid, "name": actor.facility.name, "slug": actor.facility.slug},
             "on_duty": bool(actor.member and actor.member.on_duty), "duty_since": core.iso(actor.member.duty_since) if actor.member else None,
-            "set_up": bool(row), "config": config, "unread": unread, "mark": core.marks(actor.fid)["work"], "emergency": core.live_emergency(actor.fid)}
+            "set_up": bool(row), "config": config, "unread": unread, "mark": core.work_mark(actor.fid, actor.key), "two_step": safe_login.is_on(actor.member or db.get(models.User, int(actor.key[1:]))), "emergency": core.live_emergency(actor.fid)}
 
 
 @router.get("/pulse")
@@ -96,7 +111,8 @@ def pulse(facility_id: int, background: BackgroundTasks, token: str = Depends(co
     core.pulse_allowed(token or "", facility_id)
     if core.due_for_check(facility_id):
         background.add_task(core.check_overdue, facility_id)
-    return {"mark": core.marks(facility_id)["work"], "emergency": core.live_emergency(facility_id)}
+        background.add_task(people.check_people, facility_id)
+    return {"mark": core.work_mark(facility_id, core.key_of(token)), "emergency": core.live_emergency(facility_id)}
 
 
 @router.post("/push", status_code=204)
@@ -112,15 +128,27 @@ def alerts_off(payload: PushIn, actor: Actor = Depends(get_actor), db: Session =
 
 class DutyIn(BaseModel):
     on: bool
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
 
 
 @router.post("/duty")
 def duty(payload: DutyIn, actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
     if not actor.member:
-        raise HTTPException(409, "The owner is always on duty")
-    actor.member.on_duty, actor.member.duty_since = payload.on, core.now() if payload.on else None
+        raise HTTPException(409, "The owner does not sign in for work")
+    _, config = core.load_config(actor.facility, db)
+    here, office = actor.facility, config["office"]
+    away_by = people.metres(payload.lat, payload.lng, here.lat, here.lng) if None not in (payload.lat, payload.lng, here.lat, here.lng) and office["place"] != "off" else None
+    if payload.on and office["place"] == "must" and here.lat is not None and here.lng is not None:
+        if away_by is None:
+            raise HTTPException(409, "Allow this phone to share its location, so we can see that you are at work")
+        if away_by > office["metres"]:
+            raise HTTPException(409, f"You seem to be {away_by} metres away. Sign in when you arrive, or ask your manager to sign you in.")
+    db.refresh(actor.member, with_for_update=True)
+    people.clock(db, actor.facility, config, actor.member, payload.on, away_by=away_by)
+    who = people.heads(db, actor.facility, actor.member) + [actor.key]
     db.commit()
-    core.touch(actor.fid)
+    core.touch(actor.fid, only=who)
     return {"on_duty": payload.on, "duty_since": core.iso(actor.member.duty_since)}
 
 
@@ -134,17 +162,32 @@ async def add_photo(request: Request, actor: Actor = Depends(get_actor), db: Ses
 
 # ---------- The team ----------
 
-class MemberIn(BaseModel):
+class MemberMore(BaseModel):
+    """The staff record."""
+    title: Optional[str] = Field(None, max_length=120)
+    staff_no: Optional[str] = Field(None, max_length=60)
+    phone: Optional[str] = Field(None, max_length=60)
+    pattern: Optional[Literal["week", "shifts", "none"]] = None
+    reports: Optional[Literal["", "daily", "weekly", "off"]] = None
+    leave_days: Optional[int] = Field(None, ge=0, le=366)
+    started_on: Optional[dt.date] = None
+    contract_until: Optional[dt.date] = None
+    next_of_kin: Optional[str] = Field(None, max_length=200)
+    hr_note: Optional[str] = Field(None, max_length=4000)
+    registry: Optional[bool] = None
+
+
+class MemberIn(MemberMore):
     name: str = Field(..., min_length=1, max_length=120)
     login: str = Field(..., min_length=2, max_length=120)
-    role: Literal["manager", "staff", "tenant"] = "staff"
+    role: Literal["manager", "lead", "staff", "tenant"] = "staff"
     team: str = Field("", max_length=60)
     place_id: Optional[int] = None
 
 
-class MemberEdit(BaseModel):
+class MemberEdit(MemberMore):
     name: Optional[str] = Field(None, min_length=1, max_length=120)
-    role: Optional[Literal["manager", "staff", "tenant"]] = None
+    role: Optional[Literal["manager", "lead", "staff", "tenant"]] = None
     team: Optional[str] = Field(None, max_length=60)
     place_id: Optional[int] = None
     active: Optional[bool] = None
@@ -152,7 +195,16 @@ class MemberEdit(BaseModel):
 
 def member_view(x: m.Member) -> dict:
     return {"id": x.id, "key": f"m{x.id}", "name": x.name, "login": x.login, "role": x.role, "team": x.team or "", "place_id": x.place_id, "active": x.active,
-            "joined": bool(x.hashed_password), "on_duty": x.on_duty, "duty_since": core.iso(x.duty_since)}
+            "joined": bool(x.hashed_password), "on_duty": x.on_duty, "duty_since": core.iso(x.duty_since), "title": x.title or "", "phone": x.phone or ""}
+
+
+OPEN_TO_ALL = ("id", "key", "name", "role", "team", "place_id", "active", "on_duty", "duty_since", "title", "phone")
+
+
+def staff_record(x: m.Member) -> dict:
+    """For managers only."""
+    return {**member_view(x), "staff_no": x.staff_no or "", "pattern": x.pattern or "week", "reports": x.reports or "", "leave_days": x.leave_days, "started_on": core.iso(x.started_on), "contract_until": core.iso(x.contract_until),
+            "next_of_kin": x.next_of_kin or "", "hr_note": x.hr_note or "", "registry": bool(x.registry), "pin": bool(x.pin_hash)}
 
 
 def _new_invite(x: m.Member) -> str:
@@ -171,8 +223,8 @@ def _may_change(actor: Actor, target: Optional[m.Member], role: Optional[str]):
 def members(actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
     rows = db.query(m.Member).filter(m.Member.facility_id == actor.fid).order_by(m.Member.name).all()
     if actor.boss:
-        return [member_view(x) for x in rows]
-    return [{k: v for k, v in member_view(x).items() if k not in ("login", "joined")} for x in rows if x.active]
+        return [staff_record(x) for x in rows]
+    return [{k: v for k, v in member_view(x).items() if k in OPEN_TO_ALL} for x in rows if x.active]
 
 
 @router.post("/members", status_code=201)
@@ -181,7 +233,7 @@ def add_member(payload: MemberIn, actor: Actor = Depends(get_boss), db: Session 
     core.check_place(db, actor.fid, payload.place_id)
     if payload.role == "tenant" and not payload.place_id:
         raise HTTPException(422, "Choose which shop or office they belong to")
-    x = m.Member(facility_id=actor.fid, name=payload.name.strip(), login=payload.login.strip().lower(), role=payload.role, team=payload.team, place_id=payload.place_id)
+    x = m.Member(facility_id=actor.fid, name=payload.name.strip(), login=payload.login.strip().lower(), role=payload.role, team=payload.team, place_id=payload.place_id, **payload.model_dump(include=set(MemberMore.model_fields)))
     invite = _new_invite(x)
     db.add(x)
     try:
@@ -190,7 +242,44 @@ def add_member(payload: MemberIn, actor: Actor = Depends(get_boss), db: Session 
         db.rollback()
         raise HTTPException(409, "Someone here already uses that phone, email or staff number")
     core.touch(actor.fid)
-    return {**member_view(x), "invite": invite}
+    people.forget(actor.fid)
+    return {**staff_record(x), "invite": invite}
+
+
+class PersonIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    login: str = Field(..., min_length=2, max_length=120)
+    team: str = Field("", max_length=60)
+    title: str = Field("", max_length=120)
+
+
+class ManyIn(BaseModel):
+    people: List[PersonIn] = Field(..., min_length=1, max_length=5000)
+
+
+@router.post("/members/many", status_code=201)
+def add_many(payload: ManyIn, actor: Actor = Depends(get_boss), db: Session = Depends(get_db)):
+    """A pasted staff list. People who are already here are left as they are."""
+    have = {login for (login,) in db.query(m.Member.login).filter(m.Member.facility_id == actor.fid).all()}
+    added, skipped = [], []
+    for p in payload.people:
+        login = p.login.strip().lower()
+        if login in have or len(login) < 2 or not p.name.strip():
+            skipped.append(p.name)
+            continue
+        have.add(login)
+        x = m.Member(facility_id=actor.fid, name=p.name.strip(), login=login, role="staff", team=p.team.strip(), title=p.title.strip())
+        invite = _new_invite(x)
+        core.add(db, x)
+        added.append({"id": x.id, "name": x.name, "login": login, "team": x.team, "invite": invite})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Someone else was adding the same people. Try again.")
+    core.touch(actor.fid)
+    people.forget(actor.fid)
+    return {"added": added, "skipped": skipped}
 
 
 @router.put("/members/{member_id}")
@@ -202,19 +291,20 @@ def edit_member(member_id: int, payload: MemberEdit, actor: Actor = Depends(get_
         core.check_place(db, actor.fid, data["place_id"])
     if data.get("active") is False or (data.get("role") and data["role"] != x.role):
         x.token_no += 1  # signs them out now, not when the token runs out
-        x.on_duty = False
+        people.clock(db, actor.facility, core.load_config(actor.facility, db)[1], x, False, how="manager")
         if data.get("active") is False:
             db.query(m.PushSub).filter(m.PushSub.facility_id == actor.fid, m.PushSub.who_key == f"m{x.id}").delete()
             x.invite_hash = None
     for k, v in data.items():
-        if v is not None or k == "place_id":
+        if v is not None or k in ("place_id", "leave_days", "started_on", "contract_until"):
             setattr(x, k, v)
     if x.role == "tenant" and not x.place_id:
         raise HTTPException(422, "Choose which shop or office they belong to")
     db.commit()
     core.forget_tokens(actor.fid)
     core.touch(actor.fid)
-    return member_view(x)
+    people.forget(actor.fid)
+    return staff_record(x)
 
 
 @router.post("/members/{member_id}/invite")
@@ -226,7 +316,7 @@ def invite_again(member_id: int, actor: Actor = Depends(get_boss), db: Session =
         raise HTTPException(409, "Switch this person on first")
     invite = _new_invite(x)
     db.commit()
-    return {**member_view(x), "invite": invite}
+    return {**staff_record(x), "invite": invite}
 
 
 # ---------- Jobs ----------
@@ -241,6 +331,9 @@ class JobNew(BaseModel):
     priority: Optional[Literal["low", "normal", "high", "urgent"]] = None
     team: str = Field("", max_length=60)
     assignee_id: Optional[int] = None
+    assignee_ids: List[int] = Field([], max_length=200)  # the same task for each of them
+    due_at: Optional[dt.datetime] = None
+    wants_check: bool = False
     photo: Optional[str] = Field(None, max_length=60)
 
 
@@ -266,7 +359,11 @@ def job_row(j: m.Job, names: dict) -> dict:
     return {"id": j.id, "number": j.number, "kind": j.kind, "category": j.category or "", "title": j.title, "place": j.place_text or "", "place_id": j.place_id, "priority": j.priority,
             "status": j.status, "team": j.team or "", "assignee_id": j.assignee_id, "assignee": names.get(j.assignee_id, ""), "source": j.source, "by": j.by_name or "",
             "at": core.iso(j.created_at), "due_at": core.iso(j.due_at), "done_at": core.iso(j.done_at), "late": bool(j.status in core.OPEN and j.due_at and j.due_at < core.now()),
-            "rating": j.rating, "photo": core.photo_ref(j.photo_id)}
+            "rating": j.rating, "photo": core.photo_ref(j.photo_id), "wants_check": bool(j.wants_check), "to_check": to_check(j), "checked_by": j.checked_by or "", "set_by": j.by_key or ""}
+
+
+def to_check(j: m.Job) -> bool:
+    return bool(j.wants_check and j.status == "done" and not j.checked_at)
 
 
 def _mine(actor: Actor, q):
@@ -285,11 +382,17 @@ def _job(db: Session, actor: Actor, job_id: int, lock: bool = False) -> m.Job:
 
 
 @router.get("/jobs")
-def jobs(view: Literal["open", "mine", "team", "done", "feedback"] = "open", q: str = "", before: int = 0, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
+def jobs(view: Literal["open", "mine", "team", "done", "check", "feedback"] = "open", q: str = "", before: int = 0, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
     rows = _mine(actor, db.query(m.Job).filter(m.Job.facility_id == actor.fid))
     if view == "feedback":
         actor.need_boss()
         rows = rows.filter(m.Job.kind == "feedback")
+    elif view == "check":
+        if not actor.head:
+            raise HTTPException(403, "Ask a manager to do this")
+        if not actor.boss:
+            rows = rows.filter(m.Job.assignee_id.in_([p.id for p in people.crew(db, actor.fid) if actor.leads(p)]))
+        rows = rows.filter(m.Job.wants_check.is_(True), m.Job.status == "done", m.Job.checked_at.is_(None))
     else:
         rows = rows.filter(m.Job.kind != "feedback", m.Job.status.in_(core.OPEN) if view != "done" else m.Job.status.in_(("done", "cancelled")))
     if view == "mine" and actor.member and actor.crew:
@@ -322,7 +425,11 @@ def job_full(db: Session, actor: Actor, j: m.Job) -> dict:
 @router.post("/jobs", status_code=201)
 def add_job(payload: JobNew, background: BackgroundTasks, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
     _, config = core.load_config(actor.facility, db)
-    data = payload.model_dump(exclude={"photo", "assignee_id", "team", "priority", "title"})
+    if actor.crew and len(set(payload.assignee_ids)) > 1:
+        return add_for_each(payload, background, actor, db)
+    if payload.assignee_ids:
+        payload.assignee_id = payload.assignee_ids[0]
+    data = payload.model_dump(exclude={"photo", "assignee_id", "assignee_ids", "due_at", "team", "priority", "title", "wants_check"})
     if not actor.crew:
         data["kind"] = "tenant"
         if not data["place_id"] and not data["place_text"]:
@@ -336,15 +443,63 @@ def add_job(payload: JobNew, background: BackgroundTasks, actor: Actor = Depends
         data["team"] = payload.team
     if actor.crew and payload.assignee_id:
         who = core.get_row(db, m.Member, actor.fid, payload.assignee_id)
+        if not who.active or who.role == "tenant":
+            raise HTTPException(409, "That person can't be given jobs")
         data["assignee_id"] = who.id
         data.setdefault("team", who.team)
     j = core.make_job(db, actor.facility, config, title=payload.title.strip(), source="staff" if actor.crew else "tenant", by_name=actor.name, by_key=actor.key,
                       photo_id=core.photo_from_ref(db, actor.fid, payload.photo), **data)
     if j.kind == "incident" and not payload.priority and j.priority in ("low", "normal"):
         j.priority, j.due_at = "high", core.now() + dt.timedelta(minutes=config["minutes"]["high"])
+    if actor.crew:
+        j.wants_check = payload.wants_check
+        if payload.due_at:
+            j.due_at = payload.due_at.astimezone(dt.timezone.utc).replace(tzinfo=None) if payload.due_at.tzinfo else payload.due_at
     keys = ([f"m{j.assignee_id}"] if j.assignee_id else []) + core.team_keys(db, actor.facility, j.team if not j.assignee_id else "\0", managers=j.priority == "urgent" or j.kind == "incident")
     alert = core.job_alert(j, f"{'URGENT' if j.priority == 'urgent' else 'New'}: job {j.number}")
     out = job_full(db, actor, j)
+    db.commit()
+    core.touch(actor.fid)
+    background.add_task(core.send_alerts, actor.fid, [k for k in keys if k != actor.key], **alert)
+    return out
+
+
+def add_for_each(payload: JobNew, background: BackgroundTasks, actor: Actor, db: Session) -> dict:
+    """One task for several people: each gets their own, so each can be followed."""
+    first = None
+    for member_id in dict.fromkeys(payload.assignee_ids):
+        one = add_job(payload.model_copy(update={"assignee_ids": [], "assignee_id": member_id}), background, actor, db)
+        first = first or one
+    return {**first, "made": len(set(payload.assignee_ids))}
+
+
+class CheckIn(BaseModel):
+    ok: bool
+    note: str = Field("", max_length=2000)
+
+
+@router.post("/jobs/{job_id}/check")
+def check_job(job_id: int, payload: CheckIn, background: BackgroundTasks, actor: Actor = Depends(get_head), db: Session = Depends(get_db)):
+    """The manager looked at the finished work: good, or not yet."""
+    j = _job(db, actor, job_id, lock=True)
+    if not actor.boss and not (j.assignee_id and actor.leads(db.get(m.Member, j.assignee_id))):
+        raise HTTPException(403, "That is another team's work")
+    if not to_check(j):
+        raise HTTPException(409, "There is nothing to check on this job")
+    note = f": {payload.note.strip()}" if payload.note.strip() else ""
+    if payload.ok:
+        j.checked_at, j.checked_by = core.now(), actor.name
+        core.job_event(db, j, actor.name, "Checked and accepted" + note, "status")
+    else:
+        if not note:
+            raise HTTPException(422, "Say what is still missing")
+        j.status, j.done_at, j.escalated_at = "working", None, None
+        _, config = core.load_config(actor.facility, db)
+        j.due_at = max(j.due_at or core.now(), core.now() + dt.timedelta(minutes=config["minutes"][j.priority]))
+        core.job_event(db, j, actor.name, "Sent back" + note, "status")
+        core._next_due.pop(actor.fid, None)
+    out, alert = job_full(db, actor, j), core.job_alert(j, f"{'Well done' if payload.ok else 'Sent back'}: job {j.number}")
+    keys = [f"m{j.assignee_id}"] if j.assignee_id else []
     db.commit()
     core.touch(actor.fid)
     background.add_task(core.send_alerts, actor.fid, [k for k in keys if k != actor.key], **alert)
@@ -394,6 +549,7 @@ def edit_job(job_id: int, payload: JobEdit, background: BackgroundTasks, actor: 
             j.done_at, j.accepted_at = core.now(), j.accepted_at or core.now()
         elif was in ("done", "cancelled"):
             j.done_at = None
+        j.checked_at, j.checked_by = None, None
         text = SAY[j.status] + (f": {payload.note.strip()}" if payload.note.strip() else "")
         core.job_event(db, j, actor.name, text, "status", public=True)
         if j.source == "visitor":
@@ -579,6 +735,7 @@ class PostIn(BaseModel):
     text: str = Field("", max_length=6000)
     audience: str = Field("all", max_length=70, pattern=r"^(all|staff|tenants|team:.{1,60})$")
     confirm: bool = False
+    options: List[str] = Field([], max_length=8)  # makes it a question
 
 
 def _audiences(actor: Actor) -> list:
@@ -609,24 +766,57 @@ def posts(actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
     for p in _posts_for(db, actor).limit(60).all():
         reads = db.query(m.PostRead).filter(m.PostRead.post_id == p.id).all()
         row = {"id": p.id, "title": p.title, "text": p.text or "", "audience": p.audience, "confirm": p.confirm, "by": p.by_name or "", "at": core.iso(p.created_at), "read": any(r.who_key == actor.key for r in reads)}
+        options = json.loads(p.options_json or "[]")
+        if options:
+            mine = next((r.choice for r in reads if r.who_key == actor.key), None)
+            votes = [r.choice for r in reads if r.choice is not None]
+            row["options"], row["choice"] = options, mine
+            if actor.boss or mine is not None:  # after answering, not before: others shouldn't steer you
+                row["votes"] = [votes.count(i) for i in range(len(options))]
         if actor.boss:
-            people = _audience_people(db, actor.fid, p.audience)
+            who = _audience_people(db, actor.fid, p.audience)
             seen = {r.who_key for r in reads}
-            row["read_by"], row["people"] = sum(f"m{x.id}" in seen for x in people), len(people)
-            row["missing"] = [x.name for x in people if f"m{x.id}" not in seen][:50]
+            row["read_by"], row["people"] = sum(f"m{x.id}" in seen for x in who), len(who)
+            row["missing"] = [x.name for x in who if f"m{x.id}" not in seen][:50]
         out.append(row)
     return out
 
 
 @router.post("/posts", status_code=201)
 def add_post(payload: PostIn, background: BackgroundTasks, actor: Actor = Depends(get_boss), db: Session = Depends(get_db)):
-    p = core.add(db, m.Post(facility_id=actor.fid, by_name=actor.name, **payload.model_dump()))
+    options = [o.strip()[:120] for o in payload.options if o.strip()]
+    if len(options) == 1:
+        raise HTTPException(422, "Give at least two answers to choose from")
+    p = core.add(db, m.Post(facility_id=actor.fid, by_name=actor.name, options_json=json.dumps(options) if options else None, **payload.model_dump(exclude={"options"})))
     db.add(m.PostRead(post_id=p.id, who_key=actor.key, name=actor.name))
     keys, pid = [f"m{x.id}" for x in _audience_people(db, actor.fid, p.audience)], p.id
     db.commit()
     core.touch(actor.fid)
     background.add_task(core.send_alerts, actor.fid, [k for k in keys if k != actor.key], payload.title, payload.text[:200], "posts=1", f"post{pid}")
     return {"id": pid}
+
+
+class VoteIn(BaseModel):
+    choice: int = Field(..., ge=0, le=7)
+
+
+@router.post("/posts/{post_id}/vote", status_code=204)
+def vote(post_id: int, payload: VoteIn, actor: Actor = Depends(get_actor), db: Session = Depends(get_db)):
+    """Counts are shown, never who chose what."""
+    p = _posts_for(db, actor).filter(m.Post.id == post_id).first()
+    if not p or payload.choice >= len(json.loads(p.options_json or "[]")):
+        raise HTTPException(404, "Not found")
+    row = db.query(m.PostRead).filter(m.PostRead.post_id == p.id, m.PostRead.who_key == actor.key).first()
+    if not row:
+        row = m.PostRead(post_id=p.id, who_key=actor.key, name=actor.name)
+        db.add(row)
+    row.choice = payload.choice
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Please try again")
+    core.touch(actor.fid)
 
 
 @router.post("/posts/{post_id}/read", status_code=204)
@@ -648,41 +838,6 @@ def drop_post(post_id: int, actor: Actor = Depends(get_boss), db: Session = Depe
     db.delete(p)
     db.commit()
     core.touch(actor.fid)
-
-
-# ---------- Team chat ----------
-
-class ChatIn(BaseModel):
-    channel: str = Field("all", max_length=70, pattern=r"^(all|team:.{1,60})$")
-    text: str = Field("", max_length=2000)
-    photo: Optional[str] = Field(None, max_length=60)
-
-
-def _channel(actor: Actor, channel: str) -> str:
-    if channel != "all" and not actor.boss and channel != f"team:{actor.team}":
-        raise HTTPException(403, "That chat is for another team")
-    return channel
-
-
-@router.get("/chat")
-def chat(channel: str = "all", after: int = 0, actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
-    q = db.query(m.ChatMessage).filter(m.ChatMessage.facility_id == actor.fid, m.ChatMessage.channel == _channel(actor, channel), m.ChatMessage.id > after)
-    rows = q.order_by(m.ChatMessage.id.desc()).limit(100).all()[::-1]
-    return [{"id": x.id, "who": x.who, "mine": x.who_key == actor.key, "text": x.text or "", "at": core.iso(x.at), "photo": core.photo_ref(x.photo_id)} for x in rows]
-
-
-@router.post("/chat", status_code=201)
-def say(payload: ChatIn, background: BackgroundTasks, actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
-    channel, photo = _channel(actor, payload.channel), core.photo_from_ref(db, actor.fid, payload.photo)
-    if not payload.text.strip() and not photo:
-        raise HTTPException(422, "Write something first")
-    x = core.add(db, m.ChatMessage(facility_id=actor.fid, channel=channel, who_key=actor.key, who=actor.name, text=payload.text.strip(), photo_id=photo))
-    people = db.query(m.Member).filter(m.Member.facility_id == actor.fid, m.Member.active.is_(True), m.Member.role != "tenant", m.Member.on_duty.is_(True)).all()
-    keys, mid = [f"m{p.id}" for p in people if channel == "all" or p.team == channel[5:]], x.id
-    db.commit()
-    core.touch(actor.fid)
-    background.add_task(core.send_alerts, actor.fid, [k for k in keys if k != actor.key], actor.name, payload.text.strip()[:200] or "Picture", "chat=1", "chat")
-    return {"id": mid}
 
 
 # ---------- Emergencies ----------
@@ -735,7 +890,7 @@ def start_emergency(payload: EmergencyIn, background: BackgroundTasks, actor: Ac
     message = payload.message.strip() or EMERGENCY[payload.kind]
     e = core.add(db, m.Emergency(facility_id=actor.fid, kind=payload.kind, drill=payload.drill, message=message, started_by=actor.name))
     db.add(m.EmergencyEvent(emergency_id=e.id, who=actor.name, who_key=actor.key, kind="log", text="Started" + (" (drill)" if payload.drill else "")))
-    eid, keys = e.id, core.team_keys(db, actor.facility, roles=("manager", "staff", "tenant"))
+    eid, keys = e.id, core.team_keys(db, actor.facility, roles=("manager", "lead", "staff", "tenant"))
     db.commit()
     core.set_live(actor.fid, db)
     core.touch(actor.fid, guest=True)
@@ -763,7 +918,7 @@ def emergency_say(emergency_id: int, payload: EmergencySay, background: Backgrou
     db.commit()
     if payload.kind == "update":
         core.set_live(actor.fid, db)
-        keys = core.team_keys(db, actor.facility, roles=("manager", "staff", "tenant"))
+        keys = core.team_keys(db, actor.facility, roles=("manager", "lead", "staff", "tenant"))
         background.add_task(core.send_alerts, actor.fid, [k for k in keys if k != actor.key], "Update: " + actor.facility.name, text, "emergency=1", f"e{e.id}", True)
     if payload.kind == "help":
         background.add_task(core.send_alerts, actor.fid, [k for k in core.team_keys(db, actor.facility, "Security") if k != actor.key], f"{actor.name} needs help", text, "emergency=1", f"h{actor.key}", True)
@@ -780,6 +935,6 @@ def end_emergency(emergency_id: int, background: BackgroundTasks, actor: Actor =
         db.commit()
         core.set_live(actor.fid, db)
         core.touch(actor.fid, guest=True)
-        keys = core.team_keys(db, actor.facility, roles=("manager", "staff", "tenant"))
+        keys = core.team_keys(db, actor.facility, roles=("manager", "lead", "staff", "tenant"))
         background.add_task(core.send_alerts, actor.fid, keys, "All clear: " + actor.facility.name, "The alert has ended.", "emergency=1", f"e{e.id}")
     return emergency_view(db, actor, e)

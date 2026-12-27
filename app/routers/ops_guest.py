@@ -4,7 +4,10 @@ comes back with a private code, and only that code opens it again.
 """
 import datetime as dt
 import json
+import re
 from typing import List, Literal, Optional
+
+from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -74,8 +77,20 @@ async def add_photo(request: Request, facility_id: int, db: Session = Depends(ge
     return {"photo": core.photo_ref(row.id)}
 
 
-def picture(row: m.OpsFile) -> Response:
-    return Response(row.content, media_type=row.mime, headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+def picture(row: m.OpsFile, wanted: str = "") -> Response:
+    headers = {"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"}
+    if row.mime.startswith(("audio/", "video/")):  # iPhones only play what can be sent in parts
+        headers["Accept-Ranges"], size = "bytes", len(row.content)
+        part = re.match(r"^bytes=(\d*)-(\d*)$", wanted or "")
+        if part and any(part.groups()):
+            a, b = part.groups()
+            first, last = (int(a), min(int(b or size - 1), size - 1)) if a else (max(0, size - int(b)), size - 1)
+            if first > last:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            return Response(row.content[first:last + 1], 206, media_type=row.mime, headers={**headers, "Content-Range": f"bytes {first}-{last}/{size}"})
+    elif not row.mime.startswith("image/"):  # documents are saved, never opened inside our own page
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(row.name or 'file')}"
+    return Response(row.content, media_type=row.mime, headers=headers)
 
 
 # ---------- Requests ----------
@@ -180,9 +195,9 @@ def rate(request: Request, facility_id: int, code: str, payload: RateIn, db: Ses
 
 
 @router.get("/photo/{ref}")
-def see_photo(facility_id: int, ref: str, db: Session = Depends(get_db)):
+def see_photo(request: Request, facility_id: int, ref: str, db: Session = Depends(get_db)):
     """The reference is signed and is only ever given to people allowed to see the picture."""
-    return picture(core.get_row(db, m.OpsFile, facility_id, core.photo_from_ref(db, facility_id, ref)))
+    return picture(core.get_row(db, m.OpsFile, facility_id, core.photo_from_ref(db, facility_id, ref)), request.headers.get("range", ""))
 
 
 # ---------- Bookings ----------
@@ -432,7 +447,7 @@ def ask_permit(request: Request, facility_id: int, payload: PermitIn, background
     data = payload.model_dump(exclude={"start_at", "end_at", "place_text"})
     p = core.add(db, m.Permit(facility_id=facility_id, number=row.job_no, code=core.new_code(), start_at=start, end_at=end, place_text=place.name if place else payload.place_text.strip(), **data))
     out, body = permit_view(p), f"{p.kind} · {p.company}"
-    keys = core.team_keys(db, facility, "\0")
+    keys = core.team_keys(db, facility, roles=("manager",))
     db.commit()
     core.touch(facility_id)
     background.add_task(core.send_alerts, facility_id, keys, "Permit to approve", body, f"permit={p.id}", f"p{p.id}")
@@ -450,6 +465,11 @@ class Mine(BaseModel):
     codes: List[str] = Field(..., max_length=60)
 
 
+def letter_view(r: m.Record) -> dict:
+    """What the sender of a letter may know: where it is, not who is handling it or what was said about it."""
+    return {"type": "letter", "code": r.code, "number": r.number, "title": r.subject, "status": {"open": "working"}.get(r.status, "done"), "with": r.with_team or "", "at": core.iso(r.created_at), "done_at": core.iso(r.closed_at)}
+
+
 @router.post("/mine")
 @limiter.limit("1500/minute")
 def mine(request: Request, facility_id: int, payload: Mine, db: Session = Depends(get_db)):
@@ -462,6 +482,7 @@ def mine(request: Request, facility_id: int, payload: Mine, db: Session = Depend
     out += [ticket_view(db, t) for t in pick(m.Ticket)]
     out += [visit_view(v) for v in pick(m.Visit)]
     out += [permit_view(p) for p in pick(m.Permit)]
+    out += [letter_view(r) for r in pick(m.Record)]
     return {"items": sorted(out, key=lambda x: x["at"], reverse=True)}
 
 
@@ -494,7 +515,7 @@ def push_key(facility_id: int, db: Session = Depends(get_db)):
 @limiter.limit("150/minute")
 def follow(request: Request, facility_id: int, code: str, payload: PushIn, db: Session = Depends(get_db)):
     """Tells this phone when a request moves on, or a number is called."""
-    for model in (m.Job, m.Ticket, m.Booking, m.Visit, m.Permit):
+    for model in (m.Job, m.Ticket, m.Booking, m.Visit, m.Permit, m.Record):
         if db.query(model.id).filter(model.facility_id == facility_id, model.code == code).first():
             return save_sub(db, facility_id, f"c{code}", payload)
     raise HTTPException(404, "Not found")

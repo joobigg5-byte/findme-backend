@@ -152,4 +152,14 @@ The change signals and rate limits live in memory, so run **one** instance. For 
 Overdue jobs are looked for while someone has find-me open; a sleeping free server does not send them.
 The alert signing key is made on first use and kept in `ops_secrets`. Don't delete it: every phone would have to turn alerts on again.
 
-Tests: `python test_backend.py` and `python test_ops.py`, against a running server.
+### The institution (2.1)
+
+- `app/ops_people.py`, `app/routers/ops_office.py`: attendance and absence, leave and requests, staff reports, registry, chat, staff records, licences, equipment, stores.
+- `app/routers/ops_company.py`: two-step sign-in, the company's own sign-in (OpenID Connect), the record of changes, all buildings on one page.
+- Roles: owner, manager, lead (a team leader: sees and approves only their own team), staff, tenant.
+- `app/record.py` writes one line for every change, sign-in and download. The app has no way to edit or delete one; lines go after two years. Someone with the database password could.
+- Payroll link: `GET /facilities/{id}/ops/work/office-export/attendance?days=31&form=json` with the key from Office, Safe sign-in. It can read the lists and nothing else.
+- Chat videos (up to 1 minute, made small on the phone) are kept in the database. Each building gets `VIDEO_MB` megabytes for them (200 if not set). When that is full, the oldest videos are removed; the message and its picture stay. Raise it with a paid database.
+- Company sign-in needs `email` (or `preferred_username`) in the ID token, equal to the person's "signs in with". Never set `SSO_ALLOW_LOCAL` on a live server.
+
+Tests: `test_backend.py`, `test_ops.py`, `test_office.py`, and `test_company.py` (start the server with `SSO_ALLOW_LOCAL=1`), against a running server.

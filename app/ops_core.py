@@ -5,16 +5,19 @@ switched on, "something changed" signals, and phone alerts.
 import datetime as dt
 import json
 import logging
+import os
 import re
 import secrets
 import threading
 import time
-from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -96,6 +99,10 @@ def defaults(kind: str) -> dict:
         "visitor_rules": "",
         "links": [],
         "ask_contact": False,
+        "safe": {"two_step": False, "sso_only": False},
+        "sso": {"issuer": "", "client_id": "", "name": ""},
+        "office": {"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "17:00", "late_after": 15, "place": "note", "metres": 300,
+                   "report": "daily", "report_by": "17:00", "leave_days": 20, "holidays": []},
     }
 
 
@@ -105,8 +112,10 @@ def load_config(facility: models.Facility, db: Session):
     data = defaults(facility.template_type)
     if row:
         saved = json.loads(row.data)
-        data.update({k: v for k, v in saved.items() if k in data and k != "modules"})
+        data.update({k: v for k, v in saved.items() if k in data and k not in ("modules", "office", "safe", "sso")})
         data["modules"].update({k: bool(v) for k, v in saved.get("modules", {}).items() if k in MODULES})
+        for part in ("office", "safe", "sso"):
+            data[part].update({k: v for k, v in saved.get(part, {}).items() if k in data[part]})
     return row, data
 
 
@@ -159,6 +168,14 @@ class Actor:
         return self.role in ("owner", "manager")
 
     @property
+    def head(self):
+        """May lead people: the owner and managers everyone, a team leader their own team."""
+        return self.boss or self.role == "lead"
+
+    def leads(self, member) -> bool:
+        return self.boss or (self.role == "lead" and bool(self.team) and member.team == self.team and member.role != "manager" and member.id != self.member.id)
+
+    @property
     def crew(self):
         return self.role != "tenant"
 
@@ -171,9 +188,9 @@ class Actor:
             raise HTTPException(403, "This part is for the building's own team")
 
 
-def member_token(member: m.Member) -> str:
+def member_token(member: m.Member, hours: int = 0) -> str:
     payload = {"kind": "member", "mid": member.id, "fid": member.facility_id, "n": member.token_no,
-               "exp": now() + dt.timedelta(days=MEMBER_DAYS)}
+               "exp": now() + (dt.timedelta(hours=hours) if hours else dt.timedelta(days=MEMBER_DAYS))}
     return jwt.encode(payload, auth.SECRET_KEY, algorithm=auth.ALGORITHM)
 
 
@@ -195,7 +212,7 @@ def actor_from_token(token: str, facility_id: int, db: Session) -> Actor:
     if payload.get("kind") or not payload.get("sub"):
         raise _signed_out()
     user = db.query(models.User).filter(models.User.id == int(payload["sub"])).first()
-    if not user:
+    if not user or (user.token_no or 0) != payload.get("n", 0):
         raise _signed_out()
     facility = db.query(models.Facility).filter(
         models.Facility.id == facility_id, models.Facility.organization_id == user.organization_id).first()
@@ -204,8 +221,16 @@ def actor_from_token(token: str, facility_id: int, db: Session) -> Actor:
     return Actor(facility, f"o{user.id}", user.organization.name, "owner", "Management")
 
 
-def get_actor(facility_id: int, token: str = Depends(bearer), db: Session = Depends(get_db)) -> Actor:
-    return actor_from_token(token, facility_id, db)
+def get_actor(facility_id: int, request: Request, token: str = Depends(bearer), db: Session = Depends(get_db)) -> Actor:
+    actor = actor_from_token(token, facility_id, db)
+    request.state.who = (facility_id, None, actor.key, actor.name, actor.role)  # for the record of changes
+    return actor
+
+
+def get_head(actor: "Actor" = Depends(get_actor)) -> "Actor":
+    if not actor.head:
+        raise HTTPException(403, "Ask a manager to do this")
+    return actor
 
 
 def get_crew(actor: Actor = Depends(get_actor)) -> Actor:
@@ -213,8 +238,10 @@ def get_crew(actor: Actor = Depends(get_actor)) -> Actor:
     return actor
 
 
-def get_boss(actor: Actor = Depends(get_actor)) -> Actor:
+def get_boss(actor: Actor = Depends(get_actor), db: Session = Depends(get_db)) -> Actor:
     actor.need_boss()
+    if actor.member and not actor.member.two_step and load_config(actor.facility, db)[1]["safe"]["two_step"]:
+        raise HTTPException(403, "Turn on two-step sign-in first: Office, then Safe sign-in")
     return actor
 
 
@@ -225,14 +252,21 @@ def get_boss(actor: Actor = Depends(get_actor)) -> Actor:
 _lock = threading.Lock()
 _boot = secrets.token_hex(3)
 _marks = {}  # facility id -> {"work": n, "guest": n}
+_personal = {}  # facility id -> {who: n}
 _live = {}  # facility id -> the running emergency, or None
 _checked = {}  # facility id -> when overdue jobs were last looked for
 _allowed = {}  # (token tail, facility id) -> until
 
 
-def touch(facility_id: int, guest: bool = False):
+def touch(facility_id: int, guest: bool = False, only=None):
+    """only: the people it matters to. In a company of thousands, one private message must not wake every phone."""
     with _lock:
         mark = _marks.setdefault(facility_id, {"work": 0, "guest": 0})
+        if only is not None:
+            mine = _personal.setdefault(facility_id, {})
+            for key in only:
+                mine[key] = mine.get(key, 0) + 1
+            return
         mark["work"] += 1
         if guest:
             mark["guest"] += 1
@@ -242,6 +276,17 @@ def marks(facility_id: int) -> dict:
     with _lock:
         mark = _marks.setdefault(facility_id, {"work": 0, "guest": 0})
         return {k: f"{_boot}{v}" for k, v in mark.items()}
+
+
+def work_mark(facility_id: int, key: str) -> str:
+    with _lock:
+        return f"{_boot}{_marks.setdefault(facility_id, {'work': 0, 'guest': 0})['work']}.{_personal.get(facility_id, {}).get(key, 0)}"
+
+
+def key_of(token: str) -> str:
+    """Whose token this is, without the database. Only for signals: rights are checked elsewhere."""
+    p = auth.decode_access_token(token or "") or {}
+    return f"m{p.get('mid')}" if p.get("kind") == "member" else f"o{p.get('sub')}"
 
 
 def live_emergency(facility_id: int, db_open=SessionLocal):
@@ -305,6 +350,27 @@ def due_for_check(facility_id: int, every: int = 60) -> bool:
         return True
 
 
+_tries = {}  # what -> times of recent wrong tries
+
+
+def few_tries(key: str, most: int, seconds: int) -> bool:
+    with _lock:
+        _tries[key] = [t for t in _tries.get(key, []) if t > time.time() - seconds]
+        return len(_tries[key]) < most
+
+
+def count_try(key: str):
+    with _lock:
+        if len(_tries) > 20000:
+            _tries.clear()
+        _tries.setdefault(key, []).append(time.time())
+
+
+def clear_tries(key: str):
+    with _lock:
+        _tries.pop(key, None)
+
+
 # ---------- Phone alerts (Web Push) ----------
 
 PUSH_HOSTS = re.compile(r"(^|\.)(fcm\.googleapis\.com|push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com)$")
@@ -352,34 +418,48 @@ def send_alerts(facility_id: int, keys, title: str, body: str, link: str = "", t
     from pywebpush import WebPushException, webpush
     db = SessionLocal()
     try:
-        subs = db.query(m.PushSub).filter(m.PushSub.facility_id == facility_id, m.PushSub.who_key.in_(keys)).limit(500).all()
+        subs = db.query(m.PushSub.id, m.PushSub.endpoint, m.PushSub.p256dh, m.PushSub.auth).filter(m.PushSub.facility_id == facility_id, m.PushSub.who_key.in_(keys)).all()
         if not subs:
             return
         signer, _ = vapid_keys(db)
         slug = db.query(models.Facility.slug).filter(models.Facility.id == facility_id).scalar()
-        url = f"/?facility={slug}&" + (link if link.startswith("r=") else "work=" + link.replace("=", ":"))
+        url = f"/?facility={slug}&" + (link if link.startswith("r=") else "work=" + quote(link.replace("=", ":", 1), safe=":~"))
         data = json.dumps({"title": title[:120], "body": body[:240], "url": url, "tag": tag, "urgent": urgent})
-        for s in subs:
+        db.rollback()  # nothing is held open while the phones are being called
+
+        def send(s):
             try:
                 webpush({"endpoint": s.endpoint, "keys": {"p256dh": s.p256dh, "auth": s.auth}}, data=data, vapid_private_key=signer,
                         vapid_claims={"sub": "https://wittyhub.co"}, ttl=3600, timeout=8, headers={"Urgency": "high" if urgent else "normal"})
             except WebPushException as e:
                 if e.response is not None and e.response.status_code in (404, 410):  # that phone turned alerts off
-                    db.delete(s)
+                    return s.id
                 else:
                     logger.warning("Alert not delivered: %s", str(e)[:200])
             except Exception as e:
                 logger.warning("Alert not delivered: %s", str(e)[:200])
-        db.commit()
+
+        if len(subs) == 1:
+            off = [send(subs[0])]
+        else:
+            with ThreadPoolExecutor(min(16, len(subs))) as many:
+                off = list(many.map(send, subs))
+        off = [i for i in off if i]
+        if off:
+            db.query(m.PushSub).filter(m.PushSub.id.in_(off)).delete(synchronize_session=False)
+            db.commit()
     finally:
         db.close()
 
 
-def team_keys(db: Session, facility: models.Facility, team: str = "", roles=("manager", "staff"), managers=True):
+def team_keys(db: Session, facility: models.Facility, team: str = "", roles=("manager", "lead", "staff"), managers=True):
     """Who hears about it: a team, plus the managers and the owner."""
-    q = db.query(m.Member).filter(m.Member.facility_id == facility.id, m.Member.active.is_(True), m.Member.role.in_(roles))
-    people = q.all()
-    keys = [f"m{p.id}" for p in people if not team or p.team == team or (managers and p.role == "manager")]
+    if team == "\0":  # no team, just whoever is in charge
+        roles, team = ("manager",) if managers else (), ""
+    q = db.query(m.Member.id).filter(m.Member.facility_id == facility.id, m.Member.active.is_(True), m.Member.role.in_(roles))
+    if team:
+        q = q.filter(or_(m.Member.team == team, m.Member.role == "manager") if managers else m.Member.team == team)
+    keys = [f"m{i}" for (i,) in q]
     if managers:
         keys += [f"o{u.id}" for u in facility.organization.users]
     return keys
@@ -419,6 +499,9 @@ def by_code(db: Session, model, facility_id: int, code: str, lock: bool = False)
 
 
 MAX_PHOTO = 1_500_000
+MAX_FILE = 4_000_000
+MAX_VIDEO = 8_000_000
+VIDEO_SPACE = int(os.environ.get("VIDEO_MB", "200")) * 1_000_000  # for each building; the oldest videos make room
 
 
 def image_type(content: bytes) -> str:
@@ -441,6 +524,80 @@ async def read_photo(request: Request) -> bytes:
             raise HTTPException(413, "That picture is too large")
     image_type(content)
     return content
+
+
+def file_type(content: bytes, name: str) -> str:
+    """Looks at the file itself, not at what it says it is. Nothing here can run in a browser."""
+    try:
+        return image_type(content)
+    except HTTPException:
+        pass
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if content.startswith(b"%PDF-"):
+        return "application/pdf"
+    if content.startswith(b"\x1aE\xdf\xa3"):
+        return "audio/webm"
+    if content.startswith(b"OggS"):
+        return "audio/ogg"
+    if content[4:8] == b"ftyp":
+        return "audio/mp4"
+    if content.startswith(b"ID3") or content[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf1", b"\xff\xf9"):
+        return "audio/mpeg"
+    office = {"docx": "wordprocessingml.document", "xlsx": "spreadsheetml.sheet", "pptx": "presentationml.presentation"}
+    if content.startswith(b"PK\x03\x04") and ext in office:
+        return "application/vnd.openxmlformats-officedocument." + office[ext]
+    if content.startswith(b"\xd0\xcf\x11\xe0") and ext in ("doc", "xls", "ppt"):
+        return "application/octet-stream"
+    if ext in ("txt", "csv") and b"\x00" not in content[:4000]:
+        return "application/octet-stream"
+    raise HTTPException(415, "Send a picture, a PDF, a Word, Excel or PowerPoint file, or a voice note")
+
+
+def video_type(content: bytes) -> str:
+    if content.startswith(b"\x1aE\xdf\xa3"):
+        return "video/webm"
+    if content[4:8] == b"ftyp":
+        return "video/mp4"
+    raise HTTPException(415, "That video can't be used. Send an MP4 or WebM video.")
+
+
+def make_room(db: Session, facility_id: int):
+    """Videos fill a database fast. Beyond the space set aside for them, the oldest go; their picture and the message stay."""
+    left = VIDEO_SPACE
+    for i, size in db.query(m.OpsFile.id, func.length(m.OpsFile.content)).filter(m.OpsFile.facility_id == facility_id, m.OpsFile.mime.like("video/%")).order_by(m.OpsFile.id.desc()).all():
+        left -= size
+        if left < 0:
+            db.query(m.ChatMessage).filter(m.ChatMessage.facility_id == facility_id, m.ChatMessage.photo_id == i).update({"photo_id": None}, synchronize_session=False)
+            db.query(m.OpsFile).filter(m.OpsFile.id == i).delete(synchronize_session=False)
+
+
+async def read_file(request: Request, name: str, video: bool = False):
+    most, sorry = (MAX_VIDEO, "That video is too large. Send a shorter one.") if video else (MAX_FILE, "That file is too large. The most is 4 MB.")
+    if int(request.headers.get("content-length") or 0) > most:
+        raise HTTPException(413, sorry)
+    content = b""
+    async for chunk in request.stream():
+        content += chunk
+        if len(content) > most:
+            raise HTTPException(413, sorry)
+    return content, video_type(content) if video else file_type(content, name)
+
+
+def file_view(db: Session, files_json) -> list:
+    """-> what a screen needs to show each attached file."""
+    ids = json.loads(files_json or "[]")
+    if not ids:
+        return []
+    rows = {f.id: f for f in db.query(m.OpsFile.id, m.OpsFile.name, m.OpsFile.mime).filter(m.OpsFile.id.in_(ids)).all()}
+    return [{"ref": photo_ref(i), "name": rows[i].name or "File", "mime": rows[i].mime} for i in ids if i in rows]
+
+
+def keep_files(db: Session, facility_id: int, refs) -> str:
+    """Attaches uploaded files to a record, so the daily clean-up leaves them alone."""
+    ids = [photo_from_ref(db, facility_id, r) for r in refs or []]
+    if ids:
+        db.query(m.OpsFile).filter(m.OpsFile.id.in_(ids)).update({"kept": True}, synchronize_session=False)
+    return json.dumps(ids)
 
 
 def check_photo(db: Session, facility_id: int, photo_id):
@@ -555,7 +712,7 @@ def check_overdue(facility_id: int):
         db.commit()
         for job in late:
             keys = [f"m{job.assignee_id}"] if job.assignee_id else []
-            send_alerts(facility_id, keys + team_keys(db, facility, team="\0"), **job_alert(job, f"Overdue: job {job.number}"))
+            send_alerts(facility_id, keys + team_keys(db, facility, roles=("manager",)), **job_alert(job, f"Overdue: job {job.number}"))
         nearest = waiting.order_by(m.Job.due_at).first()
         _next_due[facility_id] = (nearest.due_at - dt.datetime(1970, 1, 1)).total_seconds() if nearest else time.time() + 900
         if late:
@@ -624,8 +781,11 @@ def tidy(db: Session, facility: models.Facility, config: dict, tz: ZoneInfo):
         db.query(m.OpsFile).filter(m.OpsFile.id.in_(photos)).delete(synchronize_session=False)
     # pictures that were uploaded but never sent
     used = [db.query(c).filter(c.isnot(None)) for c in (m.Job.photo_id, m.JobEvent.photo_id, m.FoundItem.photo_id, m.ChatMessage.photo_id)]
-    q = db.query(m.OpsFile).filter(m.OpsFile.facility_id == facility.id, m.OpsFile.created_at < now() - dt.timedelta(days=1))
+    q = db.query(m.OpsFile).filter(m.OpsFile.facility_id == facility.id, m.OpsFile.created_at < now() - dt.timedelta(days=1), m.OpsFile.kept.isnot(True))
     for u in used:
         q = q.filter(m.OpsFile.id.notin_(u))
     q.delete(synchronize_session=False)
+    from . import ops_people  # it builds on this file
+    told = ops_people.daily(db, facility, config, tz)
     db.commit()
+    return told
