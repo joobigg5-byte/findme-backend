@@ -150,6 +150,7 @@ def main():
     own = lambda **k: call("POST", "/auth/login", form={"username": mail, "password": "password123", **k})
     ok("the owner too", own()[0] == 428 and own(code=app_code(ost["secret"]))[0] == 200)
     ok("turning it off needs the password", call("POST", W + "/two-step/off", {"password": "nope"}, A)[0] == 422 and call("POST", W + "/two-step/off", {"password": "password123"}, A)[0] == 204 and own()[0] == 200)
+    ok("managers see who uses two-step, colleagues do not", next(x for x in call("GET", W + "/members", token=A)[1] if x["id"] == mgr)["two_step"] is True and "two_step" not in next(x for x in call("GET", W + "/members", token=S)[1] if x["id"] == mgr))
     ok("the owner can reset a lost phone", call("POST", W + f"/members/{mgr}/two-step/reset", token=A)[0] == 204 and call("GET", W + "/me", token=M)[0] == 401)
     call("PUT", W + "/config", {"safe": {"two_step": False}}, A, 200)
     M = call("POST", W + "/login", {"login": "hannah", "password": "password123"}, code=200)[1]["token"]

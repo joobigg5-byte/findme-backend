@@ -204,7 +204,7 @@ OPEN_TO_ALL = ("id", "key", "name", "role", "team", "place_id", "active", "on_du
 def staff_record(x: m.Member) -> dict:
     """For managers only."""
     return {**member_view(x), "staff_no": x.staff_no or "", "pattern": x.pattern or "week", "reports": x.reports or "", "leave_days": x.leave_days, "started_on": core.iso(x.started_on), "contract_until": core.iso(x.contract_until),
-            "next_of_kin": x.next_of_kin or "", "hr_note": x.hr_note or "", "registry": bool(x.registry), "pin": bool(x.pin_hash)}
+            "next_of_kin": x.next_of_kin or "", "hr_note": x.hr_note or "", "registry": bool(x.registry), "pin": bool(x.pin_hash), "two_step": safe_login.is_on(x)}
 
 
 def _new_invite(x: m.Member) -> str:
