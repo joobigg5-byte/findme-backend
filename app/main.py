@@ -21,8 +21,8 @@ from .database import IS_SQLITE, engine, prepare_database
 from .auth import limiter
 from .email_utils import email_enabled
 from . import record
-from . import ops_models  # noqa: F401  (its tables must exist before prepare_database)
-from .routers import auth, facilities, directory, staff, cautions, content, products, maps, ops_guest, ops_work, ops_desk, ops_office, ops_company
+from . import meet_models, ops_models  # noqa: F401  (their tables must exist before prepare_database)
+from .routers import auth, facilities, directory, staff, cautions, content, products, maps, ops_guest, ops_work, ops_desk, ops_office, ops_company, meet
 
 # Structured logging to stdout — every real host (Render included) captures
 # stdout automatically and shows it in a log dashboard, no extra service
@@ -40,7 +40,7 @@ if _added:
 app = FastAPI(
     title="find-me API",
     description="Backend for find-me — multi-tenant facility wayfinding and directory.",
-    version="2.2.1",
+    version="2.3.1",
 )
 
 app.state.limiter = limiter
@@ -80,6 +80,7 @@ app.include_router(ops_work.router)
 app.include_router(ops_desk.router)
 app.include_router(ops_office.router)
 app.include_router(ops_company.router)
+app.include_router(meet.router)
 
 
 @app.get("/health")
