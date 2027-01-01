@@ -69,6 +69,10 @@ BY_TYPE = {
     "transit": ([_cat("Lost luggage", "Front desk", "normal", "bag"), _cat("Special assistance", "Assistance", "high", "heart")], ["Assistance"]),
     "museum": ([_cat("Group visit", "Front desk", "normal", "user")], ["Galleries"]),
     "venue": ([_cat("Seat problem", "Stewards", "normal", "user"), _cat("Behaviour nearby", "Stewards", "urgent", "alert"), _cat("Lost child or adult", "Stewards", "urgent", "alert")], ["Stewards"]),
+    "rental": ([_cat("Help getting in", "Host", "high", "door"), _cat("Something is missing", "Host", "normal", "bag")], ["Host"]),
+    "apartments": ([_cat("Repair in my home", "Maintenance", "normal", "door"), _cat("Noise", "Security", "high", "alert"), _cat("Parking", "Front desk", "normal", "parking")], []),
+    "house": ([_cat("Message for the family", "Family", "normal", "heart")], ["Family"]),
+    "gym": ([_cat("Machine is broken", "Maintenance", "high", "alert"), _cat("Classes and trainers", "Trainers", "normal", "user")], ["Trainers"]),
     "office": ([_cat("Room set-up", "Facilities", "normal", "meeting"), _cat("IT help", "IT", "normal", "monitor")], ["IT", "Facilities"]),
 }
 STARTER_CHECKLISTS = [
@@ -423,7 +427,7 @@ def send_alerts(facility_id: int, keys, title: str, body: str, link: str = "", t
             return
         signer, _ = vapid_keys(db)
         slug = db.query(models.Facility.slug).filter(models.Facility.id == facility_id).scalar()
-        url = f"/?facility={slug}&" + (link if link.startswith("r=") else "work=" + quote(link.replace("=", ":", 1), safe=":~"))
+        url = f"/?facility={slug}&" + (link if link.startswith(("r=", "stay=", "q=")) else "work=" + quote(link.replace("=", ":", 1), safe=":~"))
         data = json.dumps({"title": title[:120], "body": body[:240], "url": url, "tag": tag, "urgent": urgent})
         db.rollback()  # nothing is held open while the phones are being called
 
@@ -779,12 +783,22 @@ def tidy(db: Session, facility: models.Facility, config: dict, tz: ZoneInfo):
     if photos:
         db.query(m.Job).filter(m.Job.photo_id.in_(photos)).update({"photo_id": None}, synchronize_session=False)
         db.query(m.OpsFile).filter(m.OpsFile.id.in_(photos)).delete(synchronize_session=False)
+    from . import door_models as d
     # pictures that were uploaded but never sent
-    used = [db.query(c).filter(c.isnot(None)) for c in (m.Job.photo_id, m.JobEvent.photo_id, m.FoundItem.photo_id, m.ChatMessage.photo_id)]
+    used = [db.query(c).filter(c.isnot(None)) for c in (m.Job.photo_id, m.JobEvent.photo_id, m.FoundItem.photo_id, m.ChatMessage.photo_id, d.Knock.photo_id, d.Parcel.photo_id, d.Report.photo_id)]
     q = db.query(m.OpsFile).filter(m.OpsFile.facility_id == facility.id, m.OpsFile.created_at < now() - dt.timedelta(days=1), m.OpsFile.kept.isnot(True))
     for u in used:
         q = q.filter(m.OpsFile.id.notin_(u))
     q.delete(synchronize_session=False)
+    gone = db.query(d.Stay).filter(d.Stay.facility_id == facility.id, d.Stay.until_at < old)
+    for (i,) in gone.with_entities(d.Stay.id).all():
+        db.query(d.StayEvent).filter(d.StayEvent.stay_id == i).delete(synchronize_session=False)
+    gone.update({"name": "Removed", "contact": "", "note": "", "entry": "", "plate": "", "signed": "", "arrival": ""}, synchronize_session=False)
+    db.query(d.Report).filter(d.Report.facility_id == facility.id, d.Report.at < old).update({"name": "", "contact": "", "text": "", "photo_id": None}, synchronize_session=False)
+    db.query(d.Knock).filter(d.Knock.facility_id == facility.id, d.Knock.created_at < old).delete(synchronize_session=False)
+    db.query(d.Parcel).filter(d.Parcel.facility_id == facility.id, d.Parcel.given_at < old).update({"for_name": "Removed", "given_to": "", "note": "", "photo_id": None}, synchronize_session=False)
+    db.query(d.Loan).filter(d.Loan.facility_id == facility.id, d.Loan.back_at < old).update({"contact": ""}, synchronize_session=False)
+    db.query(d.DoorCheck).filter(d.DoorCheck.facility_id == facility.id, d.DoorCheck.why == "start", d.DoorCheck.at < old, d.DoorCheck.stay_id.in_(db.query(d.Stay.id).filter(d.Stay.facility_id == facility.id, d.Stay.name == "Removed"))).update({"who": "The guest"}, synchronize_session=False)
     from . import ops_people  # it builds on this file
     told = ops_people.daily(db, facility, config, tz)
     db.commit()

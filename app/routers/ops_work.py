@@ -19,6 +19,7 @@ from ..auth import limiter
 from ..database import get_db
 from ..ops_core import Actor, get_actor, get_boss, get_crew, get_head
 from .ops_guest import PushIn, save_sub
+from .ops_track import check_track
 
 router = APIRouter(prefix="/facilities/{facility_id}/ops/work", tags=["get-me, team"])
 
@@ -112,6 +113,7 @@ def pulse(facility_id: int, background: BackgroundTasks, token: str = Depends(co
     if core.due_for_check(facility_id):
         background.add_task(core.check_overdue, facility_id)
         background.add_task(people.check_people, facility_id)
+        background.add_task(check_track, facility_id)
     return {"mark": core.work_mark(facility_id, core.key_of(token)), "emergency": core.live_emergency(facility_id)}
 
 
@@ -558,8 +560,14 @@ def edit_job(job_id: int, payload: JobEdit, background: BackgroundTasks, actor: 
             told.add(j.by_key)
     elif payload.note.strip():
         core.job_event(db, j, actor.name, payload.note.strip())
+    from .ops_outages import job_finished
+    heard = job_finished(db, actor.fid, j.id, actor.name) if j.status == "done" else []
     out, alert, code = job_full(db, actor, j), core.job_alert(j, f"Job {j.number}: {SAY[j.status]}"), j.code
     db.commit()
+    for keys, x in heard:
+        background.add_task(core.send_alerts, actor.fid, keys, **x)
+    if heard:
+        core.touch(actor.fid, guest=True)
     core._next_due.pop(actor.fid, None)
     core.touch(actor.fid, guest=j.source == "visitor")
     background.add_task(core.send_alerts, actor.fid, [k for k in told if k != actor.key], **alert)

@@ -48,7 +48,7 @@ class TokenResponse(BaseModel):
 # Lengths match the database columns: Postgres rejects longer values.
 
 SLUG = r"^[a-z0-9-]+$"
-FACILITY_TYPES = "^(mall|church|government|hotel|hospital|school|transit|museum|venue|office)$"
+FACILITY_TYPES = "^(mall|church|government|hotel|hospital|school|transit|museum|venue|office|rental|apartments|house|gym)$"
 
 
 class FacilityUpdate(BaseModel):

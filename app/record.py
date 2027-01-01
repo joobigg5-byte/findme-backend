@@ -19,7 +19,7 @@ from .database import SessionLocal
 logger = logging.getLogger("findme.record")
 
 # Everyday traffic that is already kept elsewhere, or is private.
-SKIP = {"pulse", "say", "read_post", "vote", "add_photo", "add_file", "alerts_on", "alerts_off", "set_pin", "login", "tablet_clock", "signup", "forgot_password", "reset_password", "duty", "see_invite"}
+SKIP = {"pulse", "mark_point", "answer_knock", "say", "read_post", "vote", "add_photo", "add_file", "alerts_on", "alerts_off", "set_pin", "login", "tablet_clock", "signup", "forgot_password", "reset_password", "duty", "see_invite"}
 WORDS = {
     "save_config": "Changed the set-up", "add_member": "Added someone", "add_many": "Added a staff list", "edit_member": "Changed a staff record", "invite_again": "Made a new invitation link", "accept": "Joined",
     "mark": "Corrected attendance", "decide": "Answered a request", "add_ask": "Asked for something", "send_report": "Sent a report", "change_report": "Changed a report", "saw_report": "Read or answered a report",
@@ -29,6 +29,10 @@ WORDS = {
     "edit_stock": "Changed a store item", "move_stock": "Moved stock", "add_shift": "Added a shift", "drop_shift": "Removed a shift", "swap_shift": "Changed who works a shift", "add_post": "Wrote a notice", "drop_post": "Deleted a notice",
     "start_emergency": "Started an emergency alert", "end_emergency": "Ended an emergency alert", "emergency_say": "Wrote in an emergency", "visit_step": "Let a visitor in or out", "permit_step": "Decided about a work permit",
     "two_step_on": "Turned on two-step sign-in", "two_step_off": "Turned off two-step sign-in", "reset_two_step": "Reset someone's two-step sign-in", "sign_out_all": "Signed out on all devices", "save_sso": "Changed the company sign-in",
+    "add_doors": "Added plaques", "edit_door": "Changed a plaque", "drop_door": "Removed a plaque", "new_door_code": "Made a new plaque code", "save_guide": "Changed a door guide", "add_stay": "Added a stay", "edit_stay": "Changed a stay", "step_stay": "Moved a stay on",
+    "add_items": "Added to an inventory", "copy_items": "Copied an inventory", "edit_item": "Changed an inventory", "drop_item": "Removed from an inventory", "check_door": "Checked an inventory",
+    "announce": "Announced an outage", "tell_everyone": "Told everyone about an outage", "mark_fixed": "Marked an outage as fixed",
+    "hand_out": "Handed something out", "take_back": "Took something back", "it_is_here": "Said where a thing is", "add_many_assets": "Added a list of things", "add_round": "Made a round", "edit_round": "Changed a round", "add_parcel": "Took in a parcel", "give_parcel": "Gave out a parcel",
     "unsay": "Removed their own message", "add_group": "Made a chat group", "edit_group": "Changed a chat group",
 }
 SHOW = {"name", "login", "role", "team", "title", "active", "mark", "day", "time", "status", "kind", "way", "step", "to", "what", "days", "priority", "change", "qty", "low", "on", "modules", "office", "safe", "teams", "two_step", "sso_only", "audience", "from_day", "to_day",
@@ -60,7 +64,7 @@ def _detail(db, params: dict, query: dict, body: bytes) -> str:
             elif k in SHOW:
                 out += [f"{a.replace('_', ' ')}: {_plain(b)}" for a, b in (v.items() if isinstance(v, dict) else [(k, v)])]
             elif k == "people":
-                out.append(f"{len(v)} people")
+                out.append(f"{len(v) if isinstance(v, list) else v} people")
             else:
                 out.append(f"{k.replace('_', ' ')} (not shown)")
     return "; ".join(out)[:600]

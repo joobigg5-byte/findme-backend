@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .. import ops_core as core, ops_models as m
+from .. import door_models as d, ops_core as core, ops_models as m
 from ..auth import limiter
 from ..database import get_db
 
@@ -45,8 +45,10 @@ def overview(facility_id: int, db: Session = Depends(get_db)):
         "on": True, "modules": on, "timezone": config["timezone"], "links": config["links"], "ask_contact": config["ask_contact"],
         "emergency_number": config["emergency_number"], "visitor_rules": config["visitor_rules"], "keep_days": config["keep_days"],
         "categories": [{"name": c["name"], "icon": c["icon"]} for c in config["categories"]] if on["requests"] else [],
-        "resources": [], "lines": [], "emergency": core.live_emergency(facility_id), "mark": core.marks(facility_id)["guest"],
+        "resources": [], "lines": [], "emergency": core.live_emergency(facility_id), "mark": core.marks(facility_id)["guest"], "outages": [],
     }
+    from .ops_outages import known  # it builds on this file
+    out["outages"] = known(db, facility_id)
     if on["bookings"]:
         rows = db.query(m.Resource).filter(m.Resource.facility_id == facility_id, m.Resource.active.is_(True)).order_by(m.Resource.name).all()
         out["resources"] = [{"id": r.id, "name": r.name, "kind": r.kind, "place_id": r.place_id, "info": r.info or "", "minutes": r.minutes,
@@ -352,7 +354,7 @@ def board(facility_id: int, db: Session = Depends(get_db)):
 
 def visit_view(v: m.Visit) -> dict:
     return {"type": "visit", "code": v.code, "name": v.name, "company": v.company or "", "host": v.host or "", "purpose": v.purpose or "", "status": v.status, "place_id": v.place_id,
-            "expected_at": core.iso(v.expected_at), "in_at": core.iso(v.in_at), "out_at": core.iso(v.out_at), "at": core.iso(v.created_at)}
+            "expected_at": core.iso(v.expected_at), "plate": v.plate or "", "in_at": core.iso(v.in_at), "out_at": core.iso(v.out_at), "at": core.iso(v.created_at)}
 
 
 class VisitIn(BaseModel):
@@ -361,6 +363,7 @@ class VisitIn(BaseModel):
     contact: str = Contact
     host: str = Field("", max_length=120)
     purpose: str = Field("", max_length=300)
+    plate: str = Field("", max_length=20)
     agreed: bool = False
 
 
@@ -371,7 +374,7 @@ def sign_in(request: Request, facility_id: int, payload: VisitIn, background: Ba
     if config["visitor_rules"] and not payload.agreed:
         raise HTTPException(422, "Please read and accept the visitor rules")
     v = core.add(db, m.Visit(facility_id=facility_id, name=payload.name.strip(), company=payload.company.strip(), contact=payload.contact.strip(), host=payload.host.strip(),
-                             purpose=payload.purpose.strip(), status="waiting", in_at=core.now(), code=core.new_code(), by_name="Visitor"))
+                             purpose=payload.purpose.strip(), plate=payload.plate.strip().upper(), status="waiting", in_at=core.now(), code=core.new_code(), by_name="Visitor"))
     host = db.query(m.Member).filter(m.Member.facility_id == facility_id, m.Member.active.is_(True), func.lower(m.Member.name) == v.host.lower()).first() if v.host else None
     if host:
         v.host_member_id = host.id
@@ -470,6 +473,17 @@ def letter_view(r: m.Record) -> dict:
     return {"type": "letter", "code": r.code, "number": r.number, "title": r.subject, "status": {"open": "working"}.get(r.status, "done"), "with": r.with_team or "", "at": core.iso(r.created_at), "done_at": core.iso(r.closed_at)}
 
 
+def knock_view(k: d.Knock, door: d.Door) -> dict:
+    """What the person at the door sees."""
+    return {"type": "knock", "code": k.code, "title": f"At {door.name}", "what": k.what, "text": k.text or "", "status": "answered" if k.replied_at else "rung", "reply": k.reply or "", "at": core.iso(k.created_at), "replied_at": core.iso(k.replied_at)}
+
+
+def parcel_view(p: d.Parcel) -> dict:
+    """What the person it is for sees. The number is theirs to show when they collect it."""
+    return {"type": "parcel", "code": p.code, "number": p.number, "title": p.what, "carrier": p.carrier or "", "kept_at": p.kept_at or "", "status": p.status, "pin": p.pin if p.status == "waiting" else "", "photo": core.photo_ref(p.photo_id),
+            "at": core.iso(p.created_at), "given_at": core.iso(p.given_at), "given_to": p.given_to or ""}
+
+
 @router.post("/mine")
 @limiter.limit("1500/minute")
 def mine(request: Request, facility_id: int, payload: Mine, db: Session = Depends(get_db)):
@@ -480,9 +494,18 @@ def mine(request: Request, facility_id: int, payload: Mine, db: Session = Depend
     out += [job_view(db, j) for j in pick(m.Job)]
     out += [booking_view(b, db.get(m.Resource, b.resource_id)) for b in pick(m.Booking)]
     out += [ticket_view(db, t) for t in pick(m.Ticket)]
-    out += [visit_view(v) for v in pick(m.Visit)]
+    visits = pick(m.Visit)
+    wifi = []
+    if any(v.status == "inside" for v in visits):  # the office's guest Wi-Fi is for people who signed in, not for the wall
+        for g in db.query(d.DoorGuide).filter(d.DoorGuide.facility_id == facility_id, d.DoorGuide.kind.in_(("office", "gate"))).all():
+            wifi += [c for c in json.loads(g.data).get("cards", []) if c["k"] == "wifi"]
+    out += [{**visit_view(v), "wifi": wifi if v.status == "inside" else []} for v in visits]
     out += [permit_view(p) for p in pick(m.Permit)]
     out += [letter_view(r) for r in pick(m.Record)]
+    out += [knock_view(k, db.get(d.Door, k.door_id)) for k in pick(d.Knock)]
+    out += [parcel_view(p) for p in pick(d.Parcel)]
+    from .ops_outages import report_view  # it builds on this file
+    out += [report_view(db, r) for r in pick(d.Report)]
     return {"items": sorted(out, key=lambda x: x["at"], reverse=True)}
 
 
@@ -515,7 +538,7 @@ def push_key(facility_id: int, db: Session = Depends(get_db)):
 @limiter.limit("150/minute")
 def follow(request: Request, facility_id: int, code: str, payload: PushIn, db: Session = Depends(get_db)):
     """Tells this phone when a request moves on, or a number is called."""
-    for model in (m.Job, m.Ticket, m.Booking, m.Visit, m.Permit, m.Record):
+    for model in (m.Job, m.Ticket, m.Booking, m.Visit, m.Permit, m.Record, d.Stay, d.Knock, d.Parcel, d.Report):
         if db.query(model.id).filter(model.facility_id == facility_id, model.code == code).first():
             return save_sub(db, facility_id, f"c{code}", payload)
     raise HTTPException(404, "Not found")

@@ -396,6 +396,7 @@ class InviteIn(BaseModel):
     place_id: Optional[int] = None
     purpose: str = Field("", max_length=300)
     expected_at: Optional[dt.datetime] = None
+    plate: str = Field("", max_length=20)
     inside: bool = False  # the desk signs someone straight in
 
 

@@ -22,6 +22,7 @@ from ..database import get_db
 from ..ops_core import Actor, get_actor, get_boss, get_crew, get_head
 from .ops_desk import _safe, _tz
 from .ops_work import HHMM
+from . import ops_track as track
 
 router = APIRouter(prefix="/facilities/{facility_id}/ops/work", tags=["get-me, office"])
 
@@ -994,6 +995,7 @@ class AssetIn(BaseModel):
     every_days: Optional[int] = Field(None, ge=1, le=3660)
     next_on: Optional[dt.date] = None
     team: str = Field("", max_length=60)
+    lend: bool = False
     note: str = Field("", max_length=1000)
 
 
@@ -1005,7 +1007,7 @@ class AssetSay(BaseModel):
 
 
 def asset_view(a: m.Asset, today: dt.date, places: dict) -> dict:
-    return {"id": a.id, "name": a.name, "tag": a.tag or "", "kind": a.kind or "", "place_id": a.place_id, "place_text": a.place_text or "", "place": places.get(a.place_id) or a.place_text or "", "holder": a.holder or "", "serial": a.serial or "", "bought_on": core.iso(a.bought_on), "cover_until": core.iso(a.cover_until),
+    return {"id": a.id, "name": a.name, "tag": a.tag or "", "kind": a.kind or "", "lend": bool(a.lend), "place_id": a.place_id, "place_text": a.place_text or "", "place": places.get(a.place_id) or a.place_text or "", "holder": a.holder or "", "serial": a.serial or "", "bought_on": core.iso(a.bought_on), "cover_until": core.iso(a.cover_until),
             "covered": bool(a.cover_until and a.cover_until >= today), "every_days": a.every_days, "next_on": core.iso(a.next_on), "due": bool(a.status != "gone" and a.next_on and a.next_on <= today), "team": a.team or "", "status": a.status, "note": a.note or ""}
 
 
@@ -1016,13 +1018,15 @@ def _places(db: Session, actor: Actor) -> dict:
 @router.get("/assets")
 def assets(actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
     today, places = core.today(_tz(actor, db)), _places(db, actor)
-    rows = [asset_view(a, today, places) for a in db.query(m.Asset).filter(m.Asset.facility_id == actor.fid).all()]
+    out = track.open_loans(db, actor.fid)
+    rows = [{**asset_view(a, today, places), "loan": track.loan_view(out[a.id], a) if a.id in out else None} for a in db.query(m.Asset).filter(m.Asset.facility_id == actor.fid).all()]
     return sorted(rows, key=lambda a: (a["status"] == "gone", a["status"] == "ok", not a["due"], a["next_on"] or "9", a["name"].lower()))
 
 
 def _asset_full(db: Session, actor: Actor, a: m.Asset) -> dict:
     events = db.query(m.AssetEvent).filter(m.AssetEvent.asset_id == a.id).order_by(m.AssetEvent.id.desc()).limit(200).all()
-    return {**asset_view(a, core.today(_tz(actor, db)), _places(db, actor)), "events": [{"at": core.iso(e.at), "who": e.who or "", "kind": e.kind, "text": e.text or "", "cost": e.cost or ""} for e in events], "breakdowns": sum(e.kind == "broken" for e in events)}
+    x = track.open_loans(db, actor.fid).get(a.id)
+    return {**asset_view(a, core.today(_tz(actor, db)), _places(db, actor)), "loan": track.loan_view(x, a) if x else None, "events": [{"at": core.iso(e.at), "who": e.who or "", "kind": e.kind, "text": e.text or "", "cost": e.cost or ""} for e in events], "breakdowns": sum(e.kind == "broken" for e in events)}
 
 
 @router.get("/assets/{asset_id}")
@@ -1212,6 +1216,7 @@ def office(actor: Actor = Depends(get_crew), db: Session = Depends(get_db)):
             "to_check": count(m.Job, m.Job.wants_check.is_(True), m.Job.status == "done", m.Job.checked_at.is_(None), of(m.Job.assignee_id)), "letters_late": only(0) if not actor.boss else count(m.Record, m.Record.status == "open", m.Record.due_on < today), "letters": count(m.Record, m.Record.status == "open"),
             "broken": count(m.Asset, m.Asset.status == "broken"), "service": count(m.Asset, m.Asset.status != "gone", m.Asset.next_on <= today), "low": count(m.StockItem, m.StockItem.active.is_(True), m.StockItem.low > 0, m.StockItem.qty <= m.StockItem.low),
             "swaps": count(m.Shift, m.Shift.taker_id.isnot(None), m.Shift.start_at > core.now(), of(m.Shift.member_id)), "papers": count(m.StaffPaper, m.StaffPaper.until <= today + dt.timedelta(days=30)) if actor.boss else 0}
+    out["track"] = track.glance(db, actor, config, tz)
     return out
 
 
@@ -1243,7 +1248,7 @@ def payroll_key(actor: Actor = Depends(get_boss), db: Session = Depends(get_db))
 
 
 @router.get("/office-export/{what}")
-def office_export(what: Literal["attendance", "people", "asks", "reports", "records", "assets", "stock"], days: int = 30, form: Literal["csv", "json"] = "csv", actor: Actor = Depends(get_reader), db: Session = Depends(get_db)):
+def office_export(what: Literal["attendance", "people", "asks", "reports", "records", "assets", "stock", "loans", "rounds", "parcels", "stays", "inventory", "outages"], days: int = 30, form: Literal["csv", "json"] = "csv", actor: Actor = Depends(get_reader), db: Session = Depends(get_db)):
     _, config = core.load_config(actor.facility, db)
     tz, (first, last) = core.zone(config), _span(days, config)
     t = lambda v: core.to_local(dt.datetime.fromisoformat(v.rstrip("Z")) if isinstance(v, str) else v, tz).strftime("%Y-%m-%d %H:%M") if v else ""
@@ -1271,6 +1276,8 @@ def office_export(what: Literal["attendance", "people", "asks", "reports", "reco
         places = _places(db, actor)
         head = ["Name", "Tag", "Kind", "Serial number", "Place", "With", "Bought", "Guarantee until", "Service every (days)", "Next service", "Status", "Note"]
         rows = [[a.name, a.tag, a.kind, a.serial, places.get(a.place_id) or a.place_text, a.holder, a.bought_on, a.cover_until, a.every_days, a.next_on, a.status, a.note] for a in get(m.Asset)]
+    elif what != "stock":
+        head, rows = track.export(db, actor.fid, what, since, t)
     else:
         items = {s.id: s for s in get(m.StockItem)}
         head = ["Item", "Unit", "When", "Change", "Left", "Given to", "Note", "By"]

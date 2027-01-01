@@ -21,8 +21,8 @@ from .database import IS_SQLITE, engine, prepare_database
 from .auth import limiter
 from .email_utils import email_enabled
 from . import record
-from . import meet_models, ops_models  # noqa: F401  (their tables must exist before prepare_database)
-from .routers import auth, facilities, directory, staff, cautions, content, products, maps, ops_guest, ops_work, ops_desk, ops_office, ops_company, meet
+from . import door_models, meet_models, ops_models  # noqa: F401  (their tables must exist before prepare_database)
+from .routers import auth, facilities, directory, staff, cautions, content, products, maps, ops_guest, ops_work, ops_desk, ops_office, ops_company, ops_doors, ops_inventory, ops_outages, ops_track, meet
 
 # Structured logging to stdout — every real host (Render included) captures
 # stdout automatically and shows it in a log dashboard, no extra service
@@ -40,7 +40,7 @@ if _added:
 app = FastAPI(
     title="find-me API",
     description="Backend for find-me — multi-tenant facility wayfinding and directory.",
-    version="2.3.3",
+    version="2.4.0",
 )
 
 app.state.limiter = limiter
@@ -80,6 +80,13 @@ app.include_router(ops_work.router)
 app.include_router(ops_desk.router)
 app.include_router(ops_office.router)
 app.include_router(ops_company.router)
+app.include_router(ops_doors.guest)
+app.include_router(ops_doors.work)
+app.include_router(ops_inventory.guest)
+app.include_router(ops_inventory.work)
+app.include_router(ops_outages.guest)
+app.include_router(ops_outages.work)
+app.include_router(ops_track.router)
 app.include_router(meet.router)
 
 

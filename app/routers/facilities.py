@@ -70,6 +70,17 @@ def list_my_facilities(
     return db.query(models.Facility).filter(models.Facility.organization_id == current_user.organization_id).all()
 
 
+PRIVATE_KINDS = ("house", "rental")  # somebody's home: its address and phone are not for everyone who guesses a link
+
+
+def public_view(facility: models.Facility):
+    out = schemas.FacilityOut.model_validate(facility)
+    if facility.template_type in PRIVATE_KINDS:
+        out.address = out.phone = ""
+        out.lat = out.lng = None
+    return out
+
+
 @router.get("/{facility_id}", response_model=schemas.FacilityOut)
 def get_facility_public(facility_id: int, db: Session = Depends(get_db)):
     """
@@ -79,7 +90,7 @@ def get_facility_public(facility_id: int, db: Session = Depends(get_db)):
     facility = db.query(models.Facility).filter(models.Facility.id == facility_id).first()
     if not facility:
         raise HTTPException(status_code=404, detail="Facility not found")
-    return facility
+    return public_view(facility)
 
 
 @router.get("/by-slug/{slug}", response_model=schemas.FacilityOut)
@@ -88,7 +99,7 @@ def get_facility_by_slug(slug: str, db: Session = Depends(get_db)):
     facility = db.query(models.Facility).filter(models.Facility.slug == slug).first()
     if not facility:
         raise HTTPException(status_code=404, detail="Facility not found")
-    return facility
+    return public_view(facility)
 
 
 @router.put("/{facility_id}", response_model=schemas.FacilityOut)

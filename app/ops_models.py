@@ -96,6 +96,7 @@ class Job(Base):
     assignee_id = Column(Integer, ForeignKey("ops_members.id", ondelete="SET NULL"), nullable=True)
     source = Column(String(12), nullable=False, default="staff")  # visitor | staff | tenant | checklist
     code = Column(String(40), nullable=False, unique=True)  # the visitor's private key to this job
+    stay_id = Column(Integer, nullable=True)  # asked for from a guest's or resident's own page
     by_name = Column(String(120), default="")
     by_key = Column(String(20), default="")
     contact = Column(String(160), default="")
@@ -213,6 +214,7 @@ class Visit(Base):
     out_at = Column(DateTime, nullable=True)
     code = Column(String(40), nullable=False, unique=True)
     by_name = Column(String(120), default="")
+    plate = Column(String(20), default="")
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -541,6 +543,7 @@ class Asset(Base):
     next_on = Column(Date, nullable=True)
     team = Column(String(60), default="")
     told_for = Column(Date, nullable=True)
+    lend = Column(Boolean, nullable=True)  # people take it and bring it back
     status = Column(String(8), nullable=False, default="ok")  # ok | broken | repair | gone
     note = Column(String(1000), default="")
     files_json = Column(Text, default="[]")
