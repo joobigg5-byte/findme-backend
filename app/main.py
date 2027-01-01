@@ -40,7 +40,7 @@ if _added:
 app = FastAPI(
     title="find-me API",
     description="Backend for find-me — multi-tenant facility wayfinding and directory.",
-    version="2.4.0",
+    version="2.4.1",
 )
 
 app.state.limiter = limiter
